@@ -1,0 +1,39 @@
+# Terminal-only Cloud Relay configuration for Amazon Linux (EC2 / OCI Free Tier)
+
+[ingress]
+# UDP listener receiving multi-path framed packets from Windows WAN links
+bind_addr = "0.0.0.0:41000"
+socket_recv_buffer_bytes = 8388608
+socket_send_buffer_bytes = 8388608
+
+[reorder]
+# Maximum out-of-order window depth (packets) per stream
+max_window = 2048
+# Maximum jitter buffering delay before skipping an unrecoverable gap (ms)
+max_jitter_delay_ms = 60
+# Periodically log aggregate path & reorder metrics (seconds)
+metrics_interval_secs = 10
+
+# Outbound stream forwarding targets (keyed by stream_id from win-agent)
+# Client-side ISP switches are absorbed in the reorder engine so Castr ingest stays continuous.
+[[targets]]
+stream_id = 1
+name = "Castr Primary (vMix -> YouTube/FB/X/TG)"
+protocol = "udp"
+# Replace with your Castr SRT/UDP ingest host:port or local SRT relay bridge
+remote_addr = "127.0.0.1:29001"
+reconnect_backoff_ms = 500
+
+[[targets]]
+stream_id = 2
+name = "Castr Vertical (OBS -> Instagram/TikTok)"
+protocol = "udp"
+remote_addr = "127.0.0.1:29002"
+reconnect_backoff_ms = 500
+
+[[targets]]
+stream_id = 3
+name = "Broadcast Audio (Mixlr / SAM)"
+protocol = "tcp"
+remote_addr = "127.0.0.1:29003"
+reconnect_backoff_ms = 500

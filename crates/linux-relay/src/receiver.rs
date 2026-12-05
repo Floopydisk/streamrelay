@@ -1,0 +1,136 @@
+use std::net::SocketAddr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use proto::{
+    Packet, PacketFlags, PacketHeader, ProbePayload, TrafficTier, decode_packet,
+    decode_probe_payload, encode_packet, encode_probe_payload,
+};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
+
+/// Decoded inbound data packet tagged with the source WAN socket address.
+#[derive(Debug)]
+pub struct InboundDatagram {
+    pub src_addr: SocketAddr,
+    pub packet: Packet,
+}
+
+/// Multi-path UDP ingress receiver that answers end-to-end health probes immediately
+/// and dispatches data frames into the per-stream reorder aggregator.
+pub struct MultiPathReceiver {
+    socket: UdpSocket,
+}
+
+impl MultiPathReceiver {
+    pub async fn bind(bind_addr: &str, recv_buf: usize, send_buf: usize) -> Result<Self> {
+        let addr: SocketAddr = bind_addr
+            .parse()
+            .with_context(|| format!("invalid UDP bind address '{bind_addr}'"))?;
+        let domain = if addr.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+            .context("failed to create UDP socket")?;
+        raw.set_reuse_address(true).ok();
+        raw.set_recv_buffer_size(recv_buf).ok();
+        raw.set_send_buffer_size(send_buf).ok();
+        raw.set_nonblocking(true)
+            .context("failed to mark UDP socket nonblocking")?;
+        raw.bind(&addr.into())
+            .with_context(|| format!("failed to bind UDP ingress on {addr}"))?;
+
+        let std_sock: std::net::UdpSocket = raw.into();
+        let socket = UdpSocket::from_std(std_sock)?;
+        info!(local_addr = %socket.local_addr()?, "multi-path UDP ingress listening");
+        Ok(Self { socket })
+    }
+
+    pub async fn run(
+        self,
+        tx: mpsc::Sender<InboundDatagram>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let mut buf = vec![0u8; 2048];
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                res = self.socket.recv_from(&mut buf) => {
+                    let (len, src) = match res {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!("UDP recv_from error: {err}");
+                            continue;
+                        }
+                    };
+                    let rx_us = now_unix_us();
+                    let packet = match decode_packet(&buf[..len]) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            debug!(%src, "dropped malformed packet: {err}");
+                            continue;
+                        }
+                    };
+
+                    if packet.header.flags.contains(PacketFlags::PROBE) {
+                        self.handle_probe(&packet, src, rx_us).await;
+                        continue;
+                    }
+
+                    if packet.header.flags.contains(PacketFlags::DATA) {
+                        if tx.try_send(InboundDatagram { src_addr: src, packet }).is_err() {
+                            warn!(%src, "aggregator ingress channel saturated; dropping frame");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_probe(&self, packet: &Packet, src: SocketAddr, rx_us: u64) {
+        let Ok(probe) = decode_probe_payload(&packet.payload) else {
+            debug!(%src, "malformed probe payload");
+            return;
+        };
+        let ack_payload = encode_probe_payload(&ProbePayload {
+            probe_id: probe.probe_id,
+            client_tx_us: probe.client_tx_us,
+            relay_rx_us: rx_us,
+            relay_tx_us: now_unix_us(),
+        });
+        let ack_hdr = PacketHeader::new(
+            PacketFlags::new(PacketFlags::PROBE_ACK | PacketFlags::CONTROL),
+            TrafficTier::Tier1Broadcast,
+            packet.header.stream_id,
+            packet.header.wan_id,
+            packet.header.seq_no,
+            now_unix_us(),
+            ack_payload.len() as u16,
+        );
+        if let Ok(wire) = encode_packet(&ack_hdr, &ack_payload) {
+            if let Err(err) = self.socket.send_to(&wire, src).await {
+                debug!(%src, "failed to send probe ACK: {err}");
+            }
+        }
+    }
+}
+
+pub fn now_unix_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+#[allow(dead_code)]
+fn _bytes_check(_: Bytes) {}

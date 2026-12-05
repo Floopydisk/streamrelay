@@ -1,0 +1,112 @@
+# Hot-reloadable configuration for stream-bond Windows Agent (Aurora R16)
+# Changes saved to this file are reconciled live without restarting the agent or active streams.
+
+[relay]
+# Public IP/hostname and UDP port of the Amazon Linux / OCI cloud relay
+endpoint = "127.0.0.1:41000"
+probe_interval_ms = 500
+probe_timeout_ms = 1200
+
+[steering]
+# Options: "primary_secondary_split" (default), "failover_only", "selective_burst_redundancy"
+mode = "primary_secondary_split"
+primary_wan = "lifi"
+secondary_wan = "platinum-index"
+loss_failover_pct = 4.0
+rtt_failover_ms = 180.0
+missed_probes_down = 3
+# Anti-flapping stability window before moving Tier 1 back to recovered Primary ISP
+recovery_stability_secs = 8
+# Thresholds for optional selective burst duplication
+burst_redundancy_loss_pct = 1.5
+burst_redundancy_rtt_ms = 95.0
+# Tier 2 cap so background traffic cannot starve Tier 1 encoders
+tier2_max_kbps = 25000
+
+[exclusions]
+# Mandatory Dante Virtual Soundcard (DVS) and local LAN/VLAN isolation rules.
+# These processes, interfaces, ports, and subnets are never intercepted or tunneled over WAN.
+dante_processes = [
+    "DanteVirtualSoundcard.exe",
+    "DanteControlMonitor.exe",
+    "DanteController.exe",
+    "ConMon.exe",
+    "AudinateDanteService.exe",
+]
+dante_interface_keywords = ["dante", "audinate", "aes67", "audio-vlan"]
+dante_ports = [319, 320, 4440, 4444, 4455, 5353, 8700, 8800, 14336, 14337]
+local_lan_cidrs = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "127.0.0.0/8",
+]
+
+# Local ingest listeners that encoders (vMix, OBS, Mixlr, SAM Broadcaster) can target
+# directly for deterministic zero-restart tunneling into the Linux relay.
+[[ingests]]
+stream_id = 1
+name = "vMix -> Castr (SRT/UDP)"
+protocol = "udp"
+listen_addr = "127.0.0.1:19001"
+app_exe = "vMix64.exe"
+tier = "tier1"
+
+[[ingests]]
+stream_id = 2
+name = "OBS -> Castr (SRT/UDP)"
+protocol = "udp"
+listen_addr = "127.0.0.1:19002"
+app_exe = "obs64.exe"
+tier = "tier1"
+
+[[ingests]]
+stream_id = 3
+name = "Mixlr / SAM Audio"
+protocol = "tcp"
+listen_addr = "127.0.0.1:19003"
+app_exe = "Mixlr.exe"
+tier = "tier1"
+
+# Configured WAN connections (can be added, removed, enabled, or reassigned live in the Slint UI)
+[[wans]]
+id = "lifi"
+name = "Lifi"
+interface_name = "Ethernet"
+local_ip = "0.0.0.0"
+enabled = true
+priority = 1
+
+[[wans]]
+id = "platinum-index"
+name = "Platinum Index"
+interface_name = "Ethernet 2"
+local_ip = "0.0.0.0"
+enabled = true
+priority = 2
+
+# Per-application tunneling rules (toggleable live in the Slint UI without restart)
+[[apps]]
+display_name = "vMix"
+exe_name = "vMix64.exe"
+tunneled = true
+category = "Video · Castr (YT/FB/X/TG)"
+
+[[apps]]
+display_name = "OBS Studio"
+exe_name = "obs64.exe"
+tunneled = true
+category = "Video · Castr (IG/TikTok)"
+
+[[apps]]
+display_name = "Mixlr"
+exe_name = "Mixlr.exe"
+tunneled = true
+category = "Audio · Live Radio"
+
+[[apps]]
+display_name = "SAM Broadcaster"
+exe_name = "SAMBC.exe"
+tunneled = true
+category = "Audio · Broadcast Automation"
