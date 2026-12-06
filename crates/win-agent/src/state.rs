@@ -288,6 +288,7 @@ pub enum ControlCommand {
     },
     RefreshInterfaces,
     RefreshProcesses,
+    ClearEvents,
     ApplyConfigFromDisk(AgentConfig),
 }
 

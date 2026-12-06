@@ -483,6 +483,10 @@ fn handle_control_command(
             *running_procs = scan_running_processes();
             push_event(events, "info", "Refreshed live running Windows processes");
         }
+        ControlCommand::ClearEvents => {
+            events.clear();
+            push_event(events, "info", "Telemetry log cleared");
+        }
         ControlCommand::ApplyConfigFromDisk(disk_cfg) => {
             // Reconcile policy with newly added/removed WANs from TOML
             let old_ids: Vec<String> = cfg.wans.iter().map(|w| w.id.clone()).collect();

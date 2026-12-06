@@ -228,6 +228,12 @@ fn wire_ui_callbacks(ui: &MainWindow, cmd_tx: mpsc::Sender<ControlCommand>) {
             let _ = tx.try_send(ControlCommand::RefreshProcesses);
         });
     }
+    {
+        let tx = cmd_tx;
+        logic.on_clear_events(move || {
+            let _ = tx.try_send(ControlCommand::ClearEvents);
+        });
+    }
 }
 
 fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot) {
@@ -313,14 +319,29 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot) {
     let app_items: Vec<AppItem> = snap
         .apps
         .iter()
-        .map(|a| AppItem {
-            display_name: a.display_name.clone().into(),
-            exe_name: a.exe_name.clone().into(),
-            category: a.category.clone().into(),
-            tunneled: a.tunneled,
-            running: a.running,
-            pid_count: a.pid_count as i32,
-            is_preset: a.is_preset,
+        .map(|a| {
+            let lower = a.exe_name.to_ascii_lowercase();
+            let icon_kind = if lower.contains("vmix") {
+                "vmix"
+            } else if lower.contains("obs") {
+                "obs"
+            } else if lower.contains("mixlr") {
+                "mixlr"
+            } else if lower.contains("sam") {
+                "sam"
+            } else {
+                "custom"
+            };
+            AppItem {
+                display_name: a.display_name.clone().into(),
+                exe_name: a.exe_name.clone().into(),
+                category: a.category.clone().into(),
+                icon_kind: icon_kind.into(),
+                tunneled: a.tunneled,
+                running: a.running,
+                pid_count: a.pid_count as i32,
+                is_preset: a.is_preset,
+            }
         })
         .collect();
     data.set_apps(ModelRc::from(Rc::new(VecModel::from(app_items))));
