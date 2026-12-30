@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use proto::{
-    Packet, PacketFlags, PacketHeader, ProbePayload, TrafficTier, decode_packet,
-    decode_probe_payload, encode_packet, encode_probe_payload,
+    ADMIN_STREAM_ID, Packet, PacketFlags, PacketHeader, ProbePayload, TrafficTier,
+    decode_packet_auth, decode_probe_payload, encode_packet_auth, encode_probe_payload,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
@@ -19,15 +20,28 @@ pub struct InboundDatagram {
     pub packet: Packet,
 }
 
-/// Multi-path UDP ingress receiver that answers end-to-end health probes immediately,
-/// shares its bound socket with outbound forwarders for bidirectional return traffic,
-/// and dispatches data frames into the per-stream reorder aggregator.
+/// Authenticated remote management request received from `win-agent`.
+#[derive(Debug)]
+pub struct AdminDatagram {
+    pub src_addr: SocketAddr,
+    pub wan_id: u16,
+    pub payload: Bytes,
+}
+
+/// Multi-path UDP ingress receiver that authenticates every packet, answers end-to-end health
+/// probes immediately, dispatches remote admin RPCs, and feeds data frames to the aggregator.
 pub struct MultiPathReceiver {
     socket: Arc<UdpSocket>,
+    auth_key: Arc<[u8]>,
 }
 
 impl MultiPathReceiver {
-    pub async fn bind(bind_addr: &str, recv_buf: usize, send_buf: usize) -> Result<Self> {
+    pub async fn bind(
+        bind_addr: &str,
+        recv_buf: usize,
+        send_buf: usize,
+        auth_key: Arc<[u8]>,
+    ) -> Result<Self> {
         let addr: SocketAddr = bind_addr
             .parse()
             .with_context(|| format!("invalid UDP bind address '{bind_addr}'"))?;
@@ -49,7 +63,7 @@ impl MultiPathReceiver {
         let std_sock: std::net::UdpSocket = raw.into();
         let socket = Arc::new(UdpSocket::from_std(std_sock)?);
         info!(local_addr = %socket.local_addr()?, "multi-path UDP ingress listening");
-        Ok(Self { socket })
+        Ok(Self { socket, auth_key })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -63,9 +77,10 @@ impl MultiPathReceiver {
     pub async fn run(
         self,
         tx: mpsc::Sender<InboundDatagram>,
+        admin_tx: mpsc::Sender<AdminDatagram>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut buf = vec![0u8; 2048];
+        let mut buf = vec![0u8; 9000];
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -82,16 +97,27 @@ impl MultiPathReceiver {
                         }
                     };
                     let rx_us = now_unix_us();
-                    let packet = match decode_packet(&buf[..len]) {
+                    let packet = match decode_packet_auth(&buf[..len], &self.auth_key) {
                         Ok(p) => p,
                         Err(err) => {
-                            debug!(%src, "dropped malformed packet: {err}");
+                            debug!(%src, "dropped malformed or unauthenticated packet: {err}");
                             continue;
                         }
                     };
 
                     if packet.header.flags.contains(PacketFlags::PROBE) {
                         self.handle_probe(&packet, src, rx_us).await;
+                        continue;
+                    }
+
+                    if packet.header.stream_id == ADMIN_STREAM_ID
+                        && packet.header.flags.contains(PacketFlags::CONTROL)
+                    {
+                        let _ = admin_tx.try_send(AdminDatagram {
+                            src_addr: src,
+                            wan_id: packet.header.wan_id,
+                            payload: packet.payload,
+                        });
                         continue;
                     }
 
@@ -128,7 +154,7 @@ impl MultiPathReceiver {
             now_unix_us(),
             ack_payload.len() as u16,
         );
-        if let Ok(wire) = encode_packet(&ack_hdr, &ack_payload) {
+        if let Ok(wire) = encode_packet_auth(&ack_hdr, &ack_payload, &self.auth_key) {
             if let Err(err) = self.socket.send_to(&wire, src).await {
                 debug!(%src, "failed to send probe ACK: {err}");
             }

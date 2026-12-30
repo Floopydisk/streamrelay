@@ -3,16 +3,23 @@ pub mod forwarder;
 pub mod receiver;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use anyhow::Result;
+use proto::{
+    ADMIN_STREAM_ID, PacketFlags, PacketHeader, RelayAdminRequest, RelayAdminResponse,
+    RelayTargetSpec, TrafficTier, decode_admin_request, encode_admin_response, encode_packet_auth,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-use crate::aggregator::{AggregatorConfig, ReturnRouteTable, StreamAggregator};
-use crate::forwarder::{ForwarderConfig, ForwarderPool, TargetConfig};
-use crate::receiver::MultiPathReceiver;
+use crate::aggregator::{AggregatorConfig, ReturnRouteTable, SharedStreamTelemetry, StreamAggregator};
+use crate::forwarder::{ForwardProtocol, ForwarderConfig, ForwarderPool, TargetConfig};
+use crate::receiver::{AdminDatagram, MultiPathReceiver, now_unix_us};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayConfig {
@@ -25,6 +32,9 @@ pub struct RelayConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngressConfig {
     pub bind_addr: String,
+    /// Optional pre-shared key authenticating tunnel data, probes, and remote Castr admin RPCs.
+    #[serde(default)]
+    pub auth_token: String,
     #[serde(default = "default_sock_buf")]
     pub socket_recv_buffer_bytes: usize,
     #[serde(default = "default_sock_buf")]
@@ -54,72 +64,329 @@ fn default_metrics_interval() -> u64 {
     10
 }
 
+impl From<&TargetConfig> for RelayTargetSpec {
+    fn from(t: &TargetConfig) -> Self {
+        Self {
+            stream_id: t.stream_id,
+            name: t.name.clone(),
+            protocol: match t.protocol {
+                ForwardProtocol::Udp => "udp".into(),
+                ForwardProtocol::Tcp => "tcp".into(),
+            },
+            remote_addr: t.remote_addr.clone(),
+            reconnect_backoff_ms: t.reconnect_backoff_ms,
+        }
+    }
+}
+
+impl From<&RelayTargetSpec> for TargetConfig {
+    fn from(s: &RelayTargetSpec) -> Self {
+        Self {
+            stream_id: s.stream_id,
+            name: s.name.clone(),
+            protocol: if s.protocol.eq_ignore_ascii_case("tcp") {
+                ForwardProtocol::Tcp
+            } else {
+                ForwardProtocol::Udp
+            },
+            remote_addr: s.remote_addr.clone(),
+            reconnect_backoff_ms: s.reconnect_backoff_ms.max(100),
+        }
+    }
+}
+
+/// Live shared state enabling zero-restart hot-reload from SIGHUP or authenticated Windows RPC.
+pub struct LiveRelayController {
+    config_path: Option<PathBuf>,
+    config: RwLock<RelayConfig>,
+    revision: AtomicU64,
+    started_at: Instant,
+    forwarders: Arc<ForwarderPool>,
+    reorder_tx: watch::Sender<AggregatorConfig>,
+    telemetry: Arc<SharedStreamTelemetry>,
+}
+
+impl LiveRelayController {
+    pub fn snapshot_status(&self, req_id: u64, ok: bool, message: String) -> RelayAdminResponse {
+        let cfg = self.config.read().unwrap().clone();
+        let mut streams = self.telemetry.snapshot_all();
+        for s in &mut streams {
+            let (out_b, in_b) = self.forwarders.stats_for(s.stream_id);
+            s.bytes_forwarded_out = out_b;
+            s.bytes_returned_in = in_b;
+        }
+        RelayAdminResponse::Status {
+            req_id,
+            ok,
+            message,
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            config_revision: self.revision.load(Ordering::Relaxed),
+            bind_addr: cfg.ingress.bind_addr,
+            max_window: cfg.reorder.max_window,
+            max_jitter_delay_ms: cfg.reorder.max_jitter_delay_ms,
+            targets: cfg.targets.iter().map(RelayTargetSpec::from).collect(),
+            streams,
+        }
+    }
+
+    pub fn upsert_target(&self, spec: RelayTargetSpec) -> Result<String> {
+        if spec.remote_addr.trim().is_empty() {
+            anyhow::bail!("remote_addr cannot be empty");
+        }
+        let target = TargetConfig::from(&spec);
+        let msg = format!(
+            "Hot-loaded target #{} '{}' ({} -> {}) live",
+            target.stream_id, target.name, spec.protocol, target.remote_addr
+        );
+        {
+            let mut cfg = self.config.write().unwrap();
+            if let Some(existing) = cfg
+                .targets
+                .iter_mut()
+                .find(|t| t.stream_id == target.stream_id)
+            {
+                *existing = target.clone();
+            } else {
+                cfg.targets.push(target.clone());
+                cfg.targets.sort_by_key(|t| t.stream_id);
+            }
+            self.persist_locked(&cfg);
+        }
+        self.forwarders.upsert_target(target);
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        info!("{msg}");
+        Ok(msg)
+    }
+
+    pub fn remove_target(&self, stream_id: u32) -> Result<String> {
+        {
+            let mut cfg = self.config.write().unwrap();
+            cfg.targets.retain(|t| t.stream_id != stream_id);
+            self.persist_locked(&cfg);
+        }
+        self.forwarders.remove_target(stream_id);
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        let msg = format!("Removed outbound target #{stream_id} live without restarting relay");
+        info!("{msg}");
+        Ok(msg)
+    }
+
+    pub fn update_reorder(&self, max_window: usize, max_jitter_delay_ms: u64) -> Result<String> {
+        let clamped_win = max_window.clamp(64, 16384);
+        let clamped_jitter = max_jitter_delay_ms.clamp(5, 500);
+        let metrics_secs = {
+            let mut cfg = self.config.write().unwrap();
+            cfg.reorder.max_window = clamped_win;
+            cfg.reorder.max_jitter_delay_ms = clamped_jitter;
+            self.persist_locked(&cfg);
+            cfg.reorder.metrics_interval_secs
+        };
+        let _ = self.reorder_tx.send(AggregatorConfig {
+            max_window: clamped_win,
+            max_jitter_delay_ms: clamped_jitter,
+            metrics_interval_secs: metrics_secs,
+        });
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        let msg = format!(
+            "Updated relay reorder buffer live (window={clamped_win}, jitter={clamped_jitter}ms)"
+        );
+        info!("{msg}");
+        Ok(msg)
+    }
+
+    /// Hot-reloads targets & reorder settings from disk (used on SIGHUP).
+    pub fn reload_from_disk(&self) -> Result<()> {
+        let Some(path) = self.config_path.as_ref() else {
+            return Ok(());
+        };
+        let raw = std::fs::read_to_string(path)?;
+        let disk_cfg: RelayConfig = toml::from_str(&raw)?;
+        self.forwarders.reconcile_targets(&disk_cfg.targets);
+        let _ = self.reorder_tx.send(AggregatorConfig {
+            max_window: disk_cfg.reorder.max_window,
+            max_jitter_delay_ms: disk_cfg.reorder.max_jitter_delay_ms,
+            metrics_interval_secs: disk_cfg.reorder.metrics_interval_secs,
+        });
+        {
+            let mut cfg = self.config.write().unwrap();
+            cfg.targets = disk_cfg.targets;
+            cfg.reorder = disk_cfg.reorder;
+        }
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        info!(path = %path.display(), "hot-reloaded relay.toml live via SIGHUP");
+        Ok(())
+    }
+
+    fn persist_locked(&self, cfg: &RelayConfig) {
+        let Some(path) = self.config_path.as_ref() else {
+            return;
+        };
+        match toml::to_string_pretty(cfg) {
+            Ok(rendered) => {
+                if let Err(err) = std::fs::write(path, rendered) {
+                    warn!(path = %path.display(), "could not persist live relay config ({err}); running in memory");
+                }
+            }
+            Err(err) => warn!("failed to serialize relay config: {err}"),
+        }
+    }
+}
+
 /// Handle to a running relay instance (useful for both CLI daemon and end-to-end tests).
 pub struct RunningRelay {
     pub local_addr: SocketAddr,
+    pub controller: Arc<LiveRelayController>,
     pub join_handle: tokio::task::JoinHandle<()>,
 }
 
-/// Starts the full bidirectional multi-path cloud relay and returns its bound UDP address
-/// and completion handle.
+/// Starts the full bidirectional multi-path cloud relay with live remote admin RPC support.
 pub async fn start_relay(
     config: RelayConfig,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<RunningRelay> {
+    start_relay_with_config_path(config, None, shutdown_rx).await
+}
+
+pub async fn start_relay_with_config_path(
+    config: RelayConfig,
+    config_path: Option<PathBuf>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<RunningRelay> {
+    let auth_key: Arc<[u8]> = Arc::from(config.ingress.auth_token.as_bytes());
     let receiver = MultiPathReceiver::bind(
         &config.ingress.bind_addr,
         config.ingress.socket_recv_buffer_bytes,
         config.ingress.socket_send_buffer_bytes,
+        Arc::clone(&auth_key),
     )
     .await?;
     let local_addr = receiver.local_addr()?;
     let ingress_socket = receiver.shared_socket();
 
     let return_routes = Arc::new(ReturnRouteTable::default());
+    let shared_telemetry = Arc::new(SharedStreamTelemetry::default());
     let (ingress_tx, ingress_rx) = mpsc::channel(8192);
+    let (admin_tx, mut admin_rx) = mpsc::channel::<AdminDatagram>(128);
 
     let forwarders = Arc::new(
         ForwarderPool::new(
             ForwarderConfig {
                 targets: config.targets.clone(),
             },
-            ingress_socket,
+            Arc::clone(&ingress_socket),
             Arc::clone(&return_routes),
+            Arc::clone(&auth_key),
             shutdown_rx.clone(),
         )
         .await?,
     );
 
+    let initial_agg_cfg = AggregatorConfig {
+        max_window: config.reorder.max_window,
+        max_jitter_delay_ms: config.reorder.max_jitter_delay_ms,
+        metrics_interval_secs: config.reorder.metrics_interval_secs,
+    };
+    let (reorder_tx, reorder_rx) = watch::channel(initial_agg_cfg);
+
+    let controller = Arc::new(LiveRelayController {
+        config_path,
+        config: RwLock::new(config),
+        revision: AtomicU64::new(1),
+        started_at: Instant::now(),
+        forwarders: Arc::clone(&forwarders),
+        reorder_tx,
+        telemetry: Arc::clone(&shared_telemetry),
+    });
+
     let aggregator = StreamAggregator::new(
-        AggregatorConfig {
-            max_window: config.reorder.max_window,
-            max_jitter_delay_ms: config.reorder.max_jitter_delay_ms,
-            metrics_interval_secs: config.reorder.metrics_interval_secs,
-        },
+        initial_agg_cfg,
+        reorder_rx,
         forwarders,
         return_routes,
+        shared_telemetry,
     );
 
     let mut rx_shutdown = shutdown_rx.clone();
     let recv_task = tokio::spawn(async move {
-        if let Err(err) = receiver.run(ingress_tx, &mut rx_shutdown).await {
+        if let Err(err) = receiver.run(ingress_tx, admin_tx, &mut rx_shutdown).await {
             warn!("receiver exited with error: {err:#}");
         }
     });
 
-    let mut agg_shutdown = shutdown_rx;
+    let mut agg_shutdown = shutdown_rx.clone();
     let agg_task = tokio::spawn(async move {
         aggregator.run(ingress_rx, &mut agg_shutdown).await;
+    });
+
+    // Authenticated Remote Admin RPC loop (handles live Castr target updates from win-agent)
+    let admin_ctrl = Arc::clone(&controller);
+    let admin_sock = Arc::clone(&ingress_socket);
+    let admin_auth = Arc::clone(&auth_key);
+    let mut admin_shutdown = shutdown_rx;
+    let admin_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = admin_shutdown.changed() => {
+                    if *admin_shutdown.borrow() { break; }
+                }
+                maybe_req = admin_rx.recv() => {
+                    let Some(ad) = maybe_req else { break; };
+                    let Ok(req) = decode_admin_request(&ad.payload) else {
+                        warn!(src = %ad.src_addr, "invalid admin RPC payload");
+                        continue;
+                    };
+                    let resp = match req {
+                        RelayAdminRequest::GetStatus { req_id } => {
+                            admin_ctrl.snapshot_status(req_id, true, "OK".into())
+                        }
+                        RelayAdminRequest::UpsertTarget { req_id, target } => {
+                            match admin_ctrl.upsert_target(target) {
+                                Ok(msg) => admin_ctrl.snapshot_status(req_id, true, msg),
+                                Err(err) => admin_ctrl.snapshot_status(req_id, false, format!("{err:#}")),
+                            }
+                        }
+                        RelayAdminRequest::RemoveTarget { req_id, stream_id } => {
+                            match admin_ctrl.remove_target(stream_id) {
+                                Ok(msg) => admin_ctrl.snapshot_status(req_id, true, msg),
+                                Err(err) => admin_ctrl.snapshot_status(req_id, false, format!("{err:#}")),
+                            }
+                        }
+                        RelayAdminRequest::UpdateReorder { req_id, max_window, max_jitter_delay_ms } => {
+                            match admin_ctrl.update_reorder(max_window, max_jitter_delay_ms) {
+                                Ok(msg) => admin_ctrl.snapshot_status(req_id, true, msg),
+                                Err(err) => admin_ctrl.snapshot_status(req_id, false, format!("{err:#}")),
+                            }
+                        }
+                    };
+                    if let Ok(payload) = encode_admin_response(&resp) {
+                        let hdr = PacketHeader::new(
+                            PacketFlags::new(PacketFlags::CONTROL | PacketFlags::RETURN_PATH),
+                            TrafficTier::Tier1Broadcast,
+                            ADMIN_STREAM_ID,
+                            ad.wan_id,
+                            0,
+                            now_unix_us(),
+                            payload.len() as u16,
+                        );
+                        if let Ok(wire) = encode_packet_auth(&hdr, &payload, &admin_auth) {
+                            let _ = admin_sock.send_to(&wire, ad.src_addr).await;
+                        }
+                    }
+                }
+            }
+        }
     });
 
     let join_handle = tokio::spawn(async move {
         let _ = recv_task.await;
         let _ = agg_task.await;
+        let _ = admin_task.await;
         info!("stream-bond relay tasks stopped cleanly");
     });
 
     Ok(RunningRelay {
         local_addr,
+        controller,
         join_handle,
     })
 }

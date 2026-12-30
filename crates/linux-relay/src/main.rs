@@ -1,8 +1,9 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use linux_relay::{RelayConfig, start_relay};
+use linux_relay::{LiveRelayController, RelayConfig, start_relay_with_config_path};
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -50,6 +51,7 @@ async fn main() -> Result<()> {
         info!(
             bind = %config.ingress.bind_addr,
             targets = config.targets.len(),
+            auth_enabled = !config.ingress.auth_token.is_empty(),
             "relay configuration is valid"
         );
         return Ok(());
@@ -58,16 +60,18 @@ async fn main() -> Result<()> {
     info!(
         bind = %config.ingress.bind_addr,
         targets = config.targets.len(),
+        auth_enabled = !config.ingress.auth_token.is_empty(),
         max_window = config.reorder.max_window,
         max_jitter_ms = config.reorder.max_jitter_delay_ms,
         "starting stream-bond cloud relay"
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let running = start_relay(config, shutdown_rx).await?;
-    info!(local_addr = %running.local_addr, "stream-bond cloud relay active");
+    let running =
+        start_relay_with_config_path(config, Some(cli.config.clone()), shutdown_rx).await?;
+    info!(local_addr = %running.local_addr, "stream-bond cloud relay active (remote hot-reload armed)");
 
-    wait_for_shutdown_signal().await;
+    wait_for_signals(Arc::clone(&running.controller)).await;
     info!("shutdown signal received — draining stream-bond relay");
     let _ = shutdown_tx.send(true);
     let _ = running.join_handle.await;
@@ -75,19 +79,28 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_shutdown_signal() {
+async fn wait_for_signals(controller: Arc<LiveRelayController>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm =
             signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+        let mut sighup = signal(SignalKind::hangup()).expect("failed to register SIGHUP handler");
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = sigterm.recv() => break,
+                _ = sighup.recv() => {
+                    if let Err(err) = controller.reload_from_disk() {
+                        tracing::warn!("SIGHUP reload failed (keeping existing config): {err:#}");
+                    }
+                }
+            }
         }
     }
     #[cfg(not(unix))]
     {
+        let _ = controller;
         let _ = tokio::signal::ctrl_c().await;
     }
 }
