@@ -1,0 +1,280 @@
+// WinUI 3 Audio Isolation Page — Dante Virtual Soundcard & Local LAN Hard Bypass status and rules
+
+import { Theme } from "../theme.slint";
+import { AppData } from "../types.slint";
+import {
+    FluentBadge,
+    FluentCard,
+    FluentKpiTile,
+    FluentSectionHeader,
+} from "../components/fluent_controls.slint";
+
+export component IsolationView inherits VerticalLayout {
+    spacing: 16px;
+    alignment: start;
+
+    // WinUI 3 Page Title
+    VerticalLayout {
+        spacing: 2px;
+        Text {
+            text: "Audio & LAN Isolation";
+            font-size: Theme.font-title;
+            font-weight: 600;
+            color: Theme.text-primary;
+        }
+        Text {
+            text: "Hard bypass rules keeping Dante Virtual Soundcard (DVS), PTP clock sync, and local studio subnets off WAN tunnels.";
+            font-size: Theme.font-body;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+        }
+    }
+
+    // Protection Status Banner Card (Windows Security style)
+    FluentCard {
+        HorizontalLayout {
+            padding: 16px;
+            spacing: 14px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 12px;
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: 8px;
+                        background: Theme.success-bg;
+                        border-width: 1px;
+                        border-color: Theme.success-border;
+                        Image {
+                            source: @image-url("../icons/shield.svg");
+                            width: 20px;
+                            height: 20px;
+                            colorize: Theme.success-fg;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+                    Text {
+                        text: "Dante Hard Bypass Enforced";
+                        font-size: 16px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: "Audio-over-IP control, PTP clocking, and local RFC1918/APIPA subnets are permanently pinned to local LAN with zero WAN interception.";
+                        font-size: Theme.font-caption;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FluentBadge {
+                    show-dot: true;
+                    label: "Protected";
+                    tone: "ok";
+                }
+            }
+        }
+    }
+
+    // Summary Counters
+    HorizontalLayout {
+        spacing: 12px;
+
+        FluentKpiTile {
+            label: "Protected Audio Processes";
+            value: "\{AppData.dante-excluded-procs}";
+            sublabel: "DVS / Audinate / ConMon";
+        }
+        FluentKpiTile {
+            label: "Excluded Audio NICs";
+            value: "\{AppData.dante-excluded-nics}";
+            sublabel: "Locked from WAN binding";
+        }
+        FluentKpiTile {
+            label: "Bypassed Local Frames";
+            value: "\{AppData.dante-bypassed-frames}";
+            sublabel: "Zero WAN intercepts";
+            value-color: Theme.success-fg;
+        }
+    }
+
+    // Enforced Rules Breakdown (WinUI 3 Settings List Card)
+    FluentSectionHeader {
+        title: "Enforced Bypass Rules";
+        subtitle: "Configured via win-agent.toml exclusions and applied at the capture & socket layers.";
+    }
+
+    FluentCard {
+        VerticalLayout {
+            spacing: 0px;
+
+            // Row 1: Processes
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 14px;
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 2px;
+                    Image {
+                        source: @image-url("../icons/nav-apps.svg");
+                        width: 16px;
+                        height: 16px;
+                        colorize: Theme.text-secondary;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text {
+                        text: "Excluded Audio Processes";
+                        font-size: Theme.font-body;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: AppData.dante-processes-text;
+                        font-size: Theme.font-caption;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            // Row 2: Ports
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 14px;
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 2px;
+                    Image {
+                        source: @image-url("../icons/network.svg");
+                        width: 16px;
+                        height: 16px;
+                        colorize: Theme.text-secondary;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text {
+                        text: "Protected UDP / TCP Ports (PTP & Audio Control)";
+                        font-size: Theme.font-body;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: AppData.dante-ports-text;
+                        font-size: Theme.font-caption;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            // Row 3: Local Subnets
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 14px;
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 2px;
+                    Image {
+                        source: @image-url("../icons/scales.svg");
+                        width: 16px;
+                        height: 16px;
+                        colorize: Theme.text-secondary;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text {
+                        text: "Local Subnets Never Tunneled (RFC1918 & APIPA)";
+                        font-size: Theme.font-body;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: AppData.local-cidrs-text;
+                        font-size: Theme.font-caption;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    // Detected Excluded Audio Adapters
+    FluentSectionHeader {
+        title: "Detected Audio / Excluded Interfaces";
+    }
+
+    FluentCard {
+        VerticalLayout {
+            spacing: 0px;
+
+            for nic in AppData.detected-nics : VerticalLayout {
+                if nic.is-dante-excluded : HorizontalLayout {
+                    padding: 14px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("../icons/shield.svg");
+                                width: 16px;
+                                height: 16px;
+                                colorize: Theme.success-fg;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: nic.name;
+                                font-size: Theme.font-body;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: "\{nic.ipv4}  ·  \{nic.exclusion-reason}";
+                                font-size: Theme.font-caption;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        FluentBadge {
+                            label: "Hard Bypass";
+                            tone: "ok";
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

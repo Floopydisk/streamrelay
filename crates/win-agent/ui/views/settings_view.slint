@@ -1,0 +1,270 @@
+// WinUI 3 Settings Page — Authentic Windows 11 SettingsCard groups for Policy, Relay Buffer & Appearance
+
+import { Palette } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppData, Logic } from "../types.slint";
+import {
+    FluentButton,
+    FluentCard,
+    FluentSectionHeader,
+    FluentTextBox,
+} from "../components/fluent_controls.slint";
+
+export component SettingsView inherits VerticalLayout {
+    in-out property <string> loss-draft: AppData.policy-loss-failover;
+    in-out property <string> rtt-draft: AppData.policy-rtt-failover;
+    in-out property <string> missed-draft: AppData.policy-missed-down;
+    in-out property <string> recovery-draft: AppData.policy-recovery-secs;
+    in-out property <string> tier2-cap-draft: AppData.policy-tier2-kbps;
+    in-out property <string> reorder-win-draft: AppData.remote-relay-window;
+    in-out property <string> reorder-jitter-draft: AppData.remote-relay-jitter-ms;
+
+    spacing: 16px;
+    alignment: start;
+
+    // WinUI 3 Page Title
+    VerticalLayout {
+        spacing: 2px;
+        Text {
+            text: "Settings";
+            font-size: Theme.font-title;
+            font-weight: 600;
+            color: Theme.text-primary;
+        }
+        Text {
+            text: "Failover thresholds, anti-flapping hysteresis, relay reorder buffer, and appearance.";
+            font-size: Theme.font-body;
+            color: Theme.text-secondary;
+        }
+    }
+
+    // Section 1: Failover Thresholds & Hysteresis Policy
+    FluentSectionHeader {
+        title: "Failover & Anti-Flapping Policy";
+        subtitle: "Thresholds apply immediately to the live steering engine and persist to win-agent.toml.";
+    }
+
+    FluentCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 14px;
+
+            HorizontalLayout {
+                spacing: 10px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text { text: "Loss Failover (%)"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox { text <=> root.loss-draft; placeholder: "4.0"; }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text { text: "RTT Failover (ms)"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox { text <=> root.rtt-draft; placeholder: "180"; }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text { text: "Missed Probes Down"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox { text <=> root.missed-draft; placeholder: "3"; }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text { text: "Recovery Hold (s)"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox { text <=> root.recovery-draft; placeholder: "8"; }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text { text: "Tier 2 Cap (kbps)"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox { text <=> root.tier2-cap-draft; placeholder: "25000"; }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Current active routing: Tier 1 -> \{AppData.active-tier1-label}  ·  Tier 2 -> \{AppData.active-tier2-label}";
+                    font-size: Theme.font-caption;
+                    color: Theme.text-tertiary;
+                    vertical-alignment: center;
+                }
+                FluentButton {
+                    variant: "accent";
+                    label: "Apply Policy";
+                    clicked => {
+                        Logic.update-policy-thresholds(
+                            root.loss-draft,
+                            root.rtt-draft,
+                            root.missed-draft,
+                            root.recovery-draft,
+                            root.tier2-cap-draft,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Section 2: Remote Relay Reorder Buffer
+    FluentSectionHeader {
+        title: "Cloud Relay Reorder Buffer";
+        subtitle: "Tune jitter absorption and packet reassembly window on the remote Linux relay.";
+    }
+
+    FluentCard {
+        HorizontalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+                Text { text: "Reorder Window (packets)"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                FluentTextBox {
+                    text <=> root.reorder-win-draft;
+                    placeholder: "2048";
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+                Text { text: "Max Jitter Delay (ms)"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                FluentTextBox {
+                    text <=> root.reorder-jitter-draft;
+                    placeholder: "60";
+                }
+            }
+
+            VerticalLayout {
+                alignment: end;
+                FluentButton {
+                    label: "Update Relay Buffer";
+                    clicked => {
+                        Logic.relay-update-reorder(root.reorder-win-draft, root.reorder-jitter-draft);
+                    }
+                }
+            }
+        }
+    }
+
+    // Section 3: Personalization & About (WinUI 3 SettingsCards)
+    FluentSectionHeader {
+        title: "Personalization & Diagnostics";
+    }
+
+    FluentCard {
+        VerticalLayout {
+            spacing: 0px;
+
+            // App Theme row
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 14px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../icons/theme.svg");
+                            width: 18px;
+                            height: 18px;
+                            colorize: Theme.text-secondary;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "App Theme";
+                            font-size: Theme.font-body-large;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                        }
+                        Text {
+                            text: "Select Windows 11 Dark or Light Mica surface theme.";
+                            font-size: Theme.font-caption;
+                            color: Theme.text-secondary;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        FluentButton {
+                            label: "Dark";
+                            active: Theme.dark;
+                            clicked => {
+                                Theme.dark = true;
+                                Palette.color-scheme = ColorScheme.dark;
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        FluentButton {
+                            label: "Light";
+                            active: !Theme.dark;
+                            clicked => {
+                                Theme.dark = false;
+                                Palette.color-scheme = ColorScheme.light;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            // About / Config Revision row
+            HorizontalLayout {
+                padding: 16px;
+                spacing: 14px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../icons/info.svg");
+                            width: 18px;
+                            height: 18px;
+                            colorize: Theme.text-secondary;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "Stream.Bond Windows Agent";
+                            font-size: Theme.font-body-large;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                        }
+                        Text {
+                            text: "Zero-restart hot-reload active · Local Config Rev #\{AppData.config-revision} · Relay Endpoint: \{AppData.relay-endpoint}";
+                            font-size: Theme.font-caption;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

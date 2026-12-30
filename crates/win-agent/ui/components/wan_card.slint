@@ -1,0 +1,248 @@
+// WinUI 3 WAN Channel Card — clean tabular telemetry, crisp ProgressBar, structured actions
+
+import { Theme } from "../theme.slint";
+import { WanItem, Logic } from "../types.slint";
+import {
+    FluentCard,
+    FluentBadge,
+    FluentButton,
+    FluentIconButton,
+    FluentProgressBar,
+    FluentToggleSwitch,
+} from "fluent_controls.slint";
+
+export component WanChannelCard inherits FluentCard {
+    in property <WanItem> item;
+    in property <bool> show-management: true;
+    property <bool> show-overflow: false;
+
+    property <string> badge-tone:
+        item.status-tone == "ok" ? "ok"
+        : item.status-tone == "cyan" ? "info"
+        : item.status-tone == "warn" ? "warn"
+        : item.status-tone == "alert" ? "alert"
+        : "neutral";
+
+    property <color> indicator-color:
+        item.status-tone == "ok" ? Theme.success-fg
+        : item.status-tone == "cyan" ? Theme.info-fg
+        : item.status-tone == "warn" ? Theme.caution-fg
+        : item.status-tone == "alert" ? Theme.critical-fg
+        : Theme.text-tertiary;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        alignment: start;
+
+        // Top Header: Status dot + ISP Name & Adapter + Status Badge
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 10px;
+                alignment: start;
+
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 6px;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: root.indicator-color;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text {
+                        text: root.item.name;
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: (root.item.is-primary ? "Primary" : (root.item.is-secondary ? "Secondary" : "Standby"))
+                            + "  ·  " + root.item.interface-name + "  ·  " + root.item.local-ip;
+                        font-size: Theme.font-caption;
+                        color: Theme.text-secondary;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FluentBadge {
+                    show-dot: true;
+                    label: root.item.status-label;
+                    tone: root.badge-tone;
+                }
+            }
+        }
+
+        // Tabular Telemetry Grid (RTT, Jitter, Loss, Outbound)
+        Rectangle {
+            vertical-stretch: 0;
+            border-radius: Theme.radius-control;
+            border-width: 1px;
+            border-color: Theme.card-stroke;
+            background: Theme.card-bg-secondary;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 9px;
+                padding-bottom: 9px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: "Latency (RTT)"; font-size: 11px; color: Theme.text-tertiary; }
+                    Text { text: root.item.rtt-text; font-size: 14px; font-weight: 600; color: Theme.text-primary; }
+                }
+
+                Rectangle { horizontal-stretch: 0; width: 1px; background: Theme.divider; }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    padding-left: 12px;
+                    spacing: 2px;
+                    Text { text: "Jitter"; font-size: 11px; color: Theme.text-tertiary; }
+                    Text { text: root.item.jitter-text; font-size: 14px; font-weight: 600; color: Theme.text-primary; }
+                }
+
+                Rectangle { horizontal-stretch: 0; width: 1px; background: Theme.divider; }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    padding-left: 12px;
+                    spacing: 2px;
+                    Text { text: "Packet Loss"; font-size: 11px; color: Theme.text-tertiary; }
+                    Text {
+                        text: root.item.loss-text;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: root.item.status-tone == "alert" ? Theme.critical-fg : Theme.text-primary;
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 0; width: 1px; background: Theme.divider; }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    padding-left: 12px;
+                    spacing: 2px;
+                    Text { text: "Outbound"; font-size: 11px; color: Theme.text-tertiary; }
+                    Text { text: root.item.bitrate-text; font-size: 14px; font-weight: 600; color: root.indicator-color; }
+                }
+            }
+        }
+
+        // Link Quality Bar
+        VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Signal Quality";
+                    font-size: 11px;
+                    color: Theme.text-tertiary;
+                }
+                Text {
+                    text: "\{round(clamp(root.item.quality-score, 0.0, 100.0))}%";
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-secondary;
+                }
+            }
+            FluentProgressBar {
+                value: root.item.quality-score;
+                fill-color: root.indicator-color;
+            }
+        }
+
+        // Action Bar (Role Assignment, Enable Switch, Overflow Menu)
+        if root.show-management : HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+
+                FluentButton {
+                    compact: true;
+                    has-icon: root.item.is-primary;
+                    icon: @image-url("../icons/star.svg");
+                    label: "Primary";
+                    active: root.item.is-primary;
+                    clicked => { Logic.set-primary-wan(root.item.id); }
+                }
+
+                FluentButton {
+                    compact: true;
+                    label: "Secondary";
+                    active: root.item.is-secondary;
+                    clicked => { Logic.set-secondary-wan(root.item.id); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+
+                if root.show-overflow : FluentButton {
+                    compact: true;
+                    variant: "subtle";
+                    label: "Move Up";
+                    clicked => {
+                        root.show-overflow = false;
+                        Logic.reorder-wan(root.item.id, true);
+                    }
+                }
+
+                if root.show-overflow : FluentButton {
+                    compact: true;
+                    variant: "subtle";
+                    label: "Move Down";
+                    clicked => {
+                        root.show-overflow = false;
+                        Logic.reorder-wan(root.item.id, false);
+                    }
+                }
+
+                if root.show-overflow : FluentButton {
+                    compact: true;
+                    variant: "danger";
+                    label: "Remove";
+                    clicked => {
+                        root.show-overflow = false;
+                        Logic.remove-wan-link(root.item.id);
+                    }
+                }
+
+                FluentToggleSwitch {
+                    checked: root.item.enabled;
+                    show-label: true;
+                    on-label: "Enabled";
+                    off-label: "Disabled";
+                    toggled(val) => { Logic.toggle-wan-enabled(root.item.id, val); }
+                }
+
+                FluentIconButton {
+                    size: 28px;
+                    icon-size: 14px;
+                    icon: @image-url("../icons/dots-vertical.svg");
+                    active: root.show-overflow;
+                    clicked => { root.show-overflow = !root.show-overflow; }
+                }
+            }
+        }
+    }
+}

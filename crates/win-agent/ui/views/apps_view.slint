@@ -1,0 +1,346 @@
+// WinUI 3 Applications Page — Per-Process Capture Engine and Broadcast App Patchbay
+
+import { Theme } from "../theme.slint";
+import { AppData, Logic } from "../types.slint";
+import {
+    FluentButton,
+    FluentBadge,
+    FluentCard,
+    FluentIconButton,
+    FluentSectionHeader,
+    FluentTextBox,
+    FluentToggleSwitch,
+    ActualAppIcon,
+} from "../components/fluent_controls.slint";
+
+export component AppsView inherits VerticalLayout {
+    in-out property <bool> show-add-app: false;
+    in-out property <string> custom-app-label: "";
+    in-out property <string> custom-app-exe: "";
+
+    spacing: 16px;
+    alignment: start;
+
+    // WinUI 3 Page Title & Commands
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: space-between;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: "Applications";
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            Text {
+                text: "Select which broadcast applications are steered over Tier 1 bonded channels. Unlisted processes stay untouched.";
+                font-size: Theme.font-body;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            VerticalLayout {
+                alignment: center;
+                FluentButton {
+                    has-icon: true;
+                    icon: @image-url("../icons/refresh.svg");
+                    label: "Refresh PIDs";
+                    clicked => { Logic.refresh-processes(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FluentButton {
+                    variant: root.show-add-app ? "standard" : "accent";
+                    has-icon: !root.show-add-app;
+                    icon: @image-url("../icons/plus.svg");
+                    label: root.show-add-app ? "Cancel" : "Add Application";
+                    clicked => { root.show-add-app = !root.show-add-app; }
+                }
+            }
+        }
+    }
+
+    // Per-Process Capture Engine Settings Card (Fail-Open)
+    FluentCard {
+        HorizontalLayout {
+            padding: 16px;
+            spacing: 14px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 12px;
+
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: @image-url("../icons/broadcast.svg");
+                        width: 20px;
+                        height: 20px;
+                        colorize: AppData.capture-transparent-active ? Theme.success-fg : Theme.accent;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Text {
+                            text: "Per-Process Capture Engine (Fail-Open)";
+                            font-size: Theme.font-body-large;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+                        FluentBadge {
+                            show-dot: true;
+                            label: AppData.capture-transparent-active
+                                ? "WinDivert Active"
+                                : "Proxy · \{AppData.capture-proxy-addr}";
+                            tone: AppData.capture-transparent-active ? "ok" : "info";
+                        }
+                    }
+
+                    Text {
+                        text: AppData.capture-status-note;
+                        font-size: Theme.font-caption;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: "Steered packets: \{AppData.capture-steered-packets}  ·  Bypassed / untouched: \{AppData.capture-bypassed-packets}";
+                        font-size: 11px;
+                        color: Theme.text-tertiary;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FluentToggleSwitch {
+                    checked: AppData.capture-transparent-enabled;
+                    show-label: true;
+                    on-label: "Transparent";
+                    off-label: "Proxy";
+                    toggled(val) => { Logic.set-transparent-capture(val); }
+                }
+            }
+        }
+    }
+
+    // Expandable Add Application Rule Panel
+    if root.show-add-app : FluentCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            alignment: start;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "Add Application Steering Rule";
+                    font-size: Theme.font-body-large;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                }
+                Text {
+                    text: "Pick a running Windows process or specify an executable filename to steer live.";
+                    font-size: Theme.font-caption;
+                    color: Theme.text-secondary;
+                }
+            }
+
+            if AppData.running-candidates.length > 0 : VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Running processes";
+                    font-size: 11px;
+                    color: Theme.text-tertiary;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for proc in AppData.running-candidates : FluentButton {
+                        compact: true;
+                        label: proc;
+                        clicked => {
+                            root.custom-app-exe = proc;
+                            root.custom-app-label = proc;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+
+                VerticalLayout {
+                    horizontal-stretch: 2;
+                    spacing: 4px;
+                    Text { text: "Display Name"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox {
+                        text <=> root.custom-app-label;
+                        placeholder: "e.g. Zoom, Chrome, FFmpeg";
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 2;
+                    spacing: 4px;
+                    Text { text: "Executable Name"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox {
+                        text <=> root.custom-app-exe;
+                        placeholder: "e.g. ffmpeg.exe";
+                        accepted(_) => {
+                            if root.custom-app-exe != "" {
+                                Logic.add-app-rule(root.custom-app-label, root.custom-app-exe);
+                                root.custom-app-label = "";
+                                root.custom-app-exe = "";
+                                root.show-add-app = false;
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: end;
+                    FluentButton {
+                        variant: "accent";
+                        label: "Add Rule";
+                        enabled: root.custom-app-exe != "";
+                        clicked => {
+                            if root.custom-app-exe != "" {
+                                Logic.add-app-rule(root.custom-app-label, root.custom-app-exe);
+                                root.custom-app-label = "";
+                                root.custom-app-exe = "";
+                                root.show-add-app = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Configured Broadcast Applications List
+    FluentSectionHeader {
+        title: "Configured Broadcast Applications (\{AppData.apps.length})";
+        subtitle: "Toggle Tier 1 tunneling on or off live without restarting encoders.";
+    }
+
+    FluentCard {
+        VerticalLayout {
+            spacing: 0px;
+
+            for app[idx] in AppData.apps : VerticalLayout {
+                if idx > 0 : Rectangle {
+                    height: 1px;
+                    background: Theme.divider;
+                }
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        ActualAppIcon {
+                            kind: app.icon-kind;
+                            native-icon: app.native-icon;
+                            has-native-icon: app.has-native-icon;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        alignment: center;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            Text {
+                                text: app.display-name;
+                                font-size: Theme.font-body-large;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                text: app.exe-name;
+                                font-size: Theme.font-caption;
+                                color: Theme.text-tertiary;
+                                vertical-alignment: center;
+                            }
+
+                            if app.running : FluentBadge {
+                                show-dot: true;
+                                label: "Running · \{app.pid-count}";
+                                tone: "ok";
+                            }
+                            if !app.running : FluentBadge {
+                                label: "Idle";
+                                tone: "neutral";
+                            }
+                        }
+
+                        Text {
+                            text: app.exe-path != ""
+                                ? "\{app.category}  ·  \{app.exe-path}"
+                                : app.category;
+                            font-size: Theme.font-caption;
+                            color: Theme.text-secondary;
+                            overflow: elide;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        FluentBadge {
+                            label: app.tunneled ? "Tier 1 Priority" : "Tier 2";
+                            tone: app.tunneled ? "info" : "neutral";
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        FluentToggleSwitch {
+                            checked: app.tunneled;
+                            toggled(val) => { Logic.toggle-app-tunnel(app.exe-name, val); }
+                        }
+                    }
+
+                    if !app.is-preset : VerticalLayout {
+                        alignment: center;
+                        FluentIconButton {
+                            size: 28px;
+                            icon-size: 13px;
+                            danger: true;
+                            icon: @image-url("../icons/trash.svg");
+                            clicked => { Logic.remove-app-rule(app.exe-name); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

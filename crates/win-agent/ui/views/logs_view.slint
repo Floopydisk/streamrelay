@@ -1,0 +1,193 @@
+// WinUI 3 Event Log Page — Filterable failover, probe, and configuration telemetry table
+
+import { Theme } from "../theme.slint";
+import { AppData, Logic } from "../types.slint";
+import {
+    FluentButton,
+    FluentBadge,
+    FluentCard,
+    FluentPivotTab,
+} from "../components/fluent_controls.slint";
+
+export component LogsView inherits VerticalLayout {
+    in-out property <string> severity-filter: "all"; // "all" | "ok" | "info" | "warn" | "alert"
+
+    spacing: 14px;
+    alignment: start;
+
+    // WinUI 3 Page Title & Clear Command
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: space-between;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: "Event Log";
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            Text {
+                text: "Real-time stream steering decisions, link probe transitions, and live config reloads.";
+                font-size: Theme.font-body;
+                color: Theme.text-secondary;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            FluentButton {
+                has-icon: true;
+                icon: @image-url("../icons/trash.svg");
+                label: "Clear Log";
+                clicked => { Logic.clear-events(); }
+            }
+        }
+    }
+
+    // WinUI 3 SelectorBar / Pivot Severity Filter
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+
+        FluentPivotTab {
+            label: "All Events (\{AppData.events.length})";
+            active: root.severity-filter == "all";
+            clicked => { root.severity-filter = "all"; }
+        }
+        FluentPivotTab {
+            label: "Active";
+            active: root.severity-filter == "ok";
+            clicked => { root.severity-filter = "ok"; }
+        }
+        FluentPivotTab {
+            label: "Notice";
+            active: root.severity-filter == "info";
+            clicked => { root.severity-filter = "info"; }
+        }
+        FluentPivotTab {
+            label: "Warning";
+            active: root.severity-filter == "warn";
+            clicked => { root.severity-filter = "warn"; }
+        }
+        FluentPivotTab {
+            label: "Failover";
+            active: root.severity-filter == "alert";
+            clicked => { root.severity-filter = "alert"; }
+        }
+    }
+
+    // Structured Log Table Card
+    FluentCard {
+        VerticalLayout {
+            spacing: 0px;
+
+            // Table Header Row
+            Rectangle {
+                height: 34px;
+                background: Theme.card-bg-secondary;
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+
+                    Text {
+                        width: 84px;
+                        text: "Severity";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-tertiary;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Event Message";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-tertiary;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        width: 68px;
+                        text: "Timestamp";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-tertiary;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            if AppData.events.length == 0 : HorizontalLayout {
+                padding: 24px;
+                alignment: center;
+                Text {
+                    text: "No telemetry events recorded yet.";
+                    font-size: Theme.font-body;
+                    color: Theme.text-tertiary;
+                }
+            }
+
+            for ev[idx] in AppData.events : VerticalLayout {
+                if root.severity-filter == "all" || root.severity-filter == ev.severity : VerticalLayout {
+                    if idx > 0 : Rectangle {
+                        height: 1px;
+                        background: Theme.divider;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 12px;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            width: 84px;
+                            alignment: start;
+                            VerticalLayout {
+                                alignment: center;
+                                FluentBadge {
+                                    show-dot: true;
+                                    label: ev.severity == "ok" ? "Active"
+                                        : ev.severity == "warn" ? "Warning"
+                                        : ev.severity == "alert" ? "Failover"
+                                        : "Notice";
+                                    tone: ev.severity == "ok" ? "ok"
+                                        : ev.severity == "warn" ? "warn"
+                                        : ev.severity == "alert" ? "alert"
+                                        : "info";
+                                }
+                            }
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: ev.message;
+                            font-size: Theme.font-body;
+                            color: Theme.text-primary;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            width: 68px;
+                            text: ev.timestamp;
+                            font-size: Theme.font-caption;
+                            color: Theme.text-tertiary;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

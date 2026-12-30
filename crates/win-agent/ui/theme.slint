@@ -1,0 +1,81 @@
+// Windows 11 / WinUI 3 (Fluent Design System 2) Design Tokens
+// Follows official Mica Base, Layer, Card, Control, Stroke, Accent, and Semantic Status ramps.
+
+export global Theme {
+    in-out property <bool> dark: true;
+
+    // Surface & Mica Elevation Hierarchy (Dark = Mica #202020, Light = Mica #f3f3f3)
+    out property <color> mica-base:          dark ? #202020 : #f3f3f3;
+    out property <color> layer-bg:           dark ? #272727 : #f9f9f9;
+    out property <color> card-bg:            dark ? #2c2c2c : #ffffff;
+    out property <color> card-bg-secondary:  dark ? #252525 : #f6f6f6;
+    out property <color> card-bg-hover:      dark ? #323232 : #fafafa;
+    out property <color> subtle-hover:       dark ? #ffffff0f : #00000009;
+    out property <color> subtle-pressed:     dark ? #ffffff0a : #00000006;
+
+    // Interactive Control Fills
+    out property <color> control-fill:           dark ? #363636 : #ffffff;
+    out property <color> control-fill-hover:     dark ? #3d3d3d : #fbfbfb;
+    out property <color> control-fill-pressed:   dark ? #2e2e2e : #f5f5f5;
+    out property <color> control-fill-disabled:  dark ? #2a2a2a : #f3f3f3;
+    out property <color> input-fill:             dark ? #2a2a2a : #ffffff;
+    out property <color> input-fill-focus:       dark ? #1f1f1f : #ffffff;
+
+    // Hairline Borders & Dividers (Fluent 2 Stroke Tokens)
+    out property <color> layer-stroke:           dark ? #ffffff12 : #00000012;
+    out property <color> card-stroke:            dark ? #ffffff11 : #0000000f;
+    out property <color> control-stroke:         dark ? #ffffff17 : #00000016;
+    out property <color> control-stroke-strong:  dark ? #ffffff28 : #00000028;
+    out property <color> control-bottom-stroke:  dark ? #ffffff8b : #00000072;
+    out property <color> divider:                dark ? #ffffff14 : #00000012;
+
+    // Typography Ink Ramp
+    out property <color> text-primary:           dark ? #ffffff : #1a1a1a;
+    out property <color> text-secondary:         dark ? #c5c5c5 : #5d5d5d;
+    out property <color> text-tertiary:          dark ? #8f8f8f : #767676;
+    out property <color> text-on-accent:         dark ? #000000 : #ffffff;
+
+    // Windows 11 System Accent (Fluent Blue)
+    out property <color> accent:                 dark ? #60cdff : #005fb8;
+    out property <color> accent-hover:           dark ? #57bde9 : #196ec0;
+    out property <color> accent-pressed:         dark ? #4caad4 : #004e98;
+    out property <color> accent-text:            dark ? #99ebff : #003e92;
+    out property <color> accent-subtle-bg:       dark ? #60cdff1c : #005fb814;
+    out property <color> accent-subtle-border:   dark ? #60cdff44 : #005fb838;
+
+    // Semantic System Status Colors (WinUI 3 InfoBar & Badge Tokens)
+    out property <color> success-fg:             dark ? #6ccb5f : #0f7b0f;
+    out property <color> success-bg:             dark ? #2b3523 : #dff6dd;
+    out property <color> success-border:         dark ? #6ccb5f3d : #0f7b0f30;
+
+    out property <color> caution-fg:             dark ? #fce100 : #9d5d00;
+    out property <color> caution-bg:             dark ? #3a321d : #fff4ce;
+    out property <color> caution-border:         dark ? #fce10040 : #9d5d0033;
+
+    out property <color> critical-fg:            dark ? #ff99a4 : #c42b1c;
+    out property <color> critical-bg:            dark ? #3d2424 : #fde7e9;
+    out property <color> critical-border:        dark ? #ff99a440 : #c42b1c36;
+
+    out property <color> info-fg:                dark ? #60cdff : #005fb8;
+    out property <color> info-bg:                dark ? #22303c : #eef6fc;
+    out property <color> info-border:            dark ? #60cdff38 : #005fb830;
+
+    // Neutral Badge
+    out property <color> neutral-bg:             dark ? #ffffff10 : #0000000b;
+    out property <color> neutral-border:         dark ? #ffffff1a : #00000014;
+
+    // Progress Track
+    out property <color> progress-track:         dark ? #ffffff1c : #00000018;
+
+    // Official Fluent 2 Corner Radii
+    out property <length> radius-control:        4px;
+    out property <length> radius-card:           8px;
+    out property <length> radius-overlay:        8px;
+
+    // Fluent 2 Type Ramp
+    out property <length> font-caption:          12px;
+    out property <length> font-body:             13px;
+    out property <length> font-body-large:       14px;
+    out property <length> font-subtitle:         18px;
+    out property <length> font-title:            26px;
+}

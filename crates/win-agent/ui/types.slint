@@ -1,0 +1,309 @@
+// Shared data models, live telemetry state, and control callbacks for Stream.Bond WinUI 3 Console.
+// Struct layouts, AppData properties, and Logic callbacks match crates/win-agent/src/main.rs exactly.
+
+export struct WanItem {
+    id: string,
+    name: string,
+    interface-name: string,
+    local-ip: string,
+    enabled: bool,
+    is-primary: bool,
+    is-secondary: bool,
+    status-label: string,
+    status-tone: string, // "ok" | "cyan" | "warn" | "alert" | "muted"
+    rtt-text: string,
+    jitter-text: string,
+    loss-text: string,
+    bitrate-text: string,
+    quality-score: float,
+}
+
+export struct NicCandidate {
+    name: string,
+    ipv4: string,
+    is-dante-excluded: bool,
+    exclusion-reason: string,
+}
+
+export struct AppItem {
+    display-name: string,
+    exe-name: string,
+    exe-path: string,
+    category: string,
+    icon-kind: string, // "vmix" | "obs" | "mixlr" | "sam" | "vlc" | "custom"
+    native-icon: image,
+    has-native-icon: bool,
+    tunneled: bool,
+    running: bool,
+    pid-count: int,
+    is-preset: bool,
+}
+
+export struct EventItem {
+    timestamp: string,
+    severity: string, // "ok" | "info" | "warn" | "alert"
+    message: string,
+}
+
+export struct IngestItem {
+    stream-id: int,
+    name: string,
+    protocol: string,
+    listen-addr: string,
+    app-exe: string,
+    is-tier1: bool,
+    active-wan: string,
+    tx-packets: int,
+    rx-packets: int,
+}
+
+export struct RelayTargetItem {
+    stream-id: int,
+    name: string,
+    protocol: string,
+    remote-addr: string,
+    emitted-packets: int,
+    path-switches: int,
+    out-kb: int,
+    in-kb: int,
+}
+
+export global AppData {
+    in-out property <string> relay-endpoint: "127.0.0.1:41000";
+    in-out property <bool> relay-auth-configured: false;
+    in-out property <bool> relay-connected: true;
+    in-out property <bool> remote-relay-synced: false;
+    in-out property <string> remote-relay-uptime: "0m";
+    in-out property <int> remote-relay-rev: 1;
+    in-out property <string> remote-relay-jitter-ms: "60";
+    in-out property <string> remote-relay-window: "2048";
+    in-out property <string> remote-relay-status-msg: "Waiting for cloud relay sync";
+    in-out property <[RelayTargetItem]> remote-targets: [
+        {
+            stream-id: 1,
+            name: "Castr Primary (vMix)",
+            protocol: "UDP",
+            remote-addr: "127.0.0.1:29001",
+            emitted-packets: 0,
+            path-switches: 0,
+            out-kb: 0,
+            in-kb: 0,
+        },
+        {
+            stream-id: 2,
+            name: "Castr Vertical (OBS)",
+            protocol: "UDP",
+            remote-addr: "127.0.0.1:29002",
+            emitted-packets: 0,
+            path-switches: 0,
+            out-kb: 0,
+            in-kb: 0,
+        },
+        {
+            stream-id: 3,
+            name: "Broadcast Audio (Mixlr / SAM)",
+            protocol: "TCP",
+            remote-addr: "127.0.0.1:29003",
+            emitted-packets: 0,
+            path-switches: 0,
+            out-kb: 0,
+            in-kb: 0,
+        },
+    ];
+    in-out property <string> capture-mode-label: "Per-Process Proxy + Direct Ingests (Fail-Open)";
+    in-out property <string> capture-proxy-addr: "127.0.0.1:10808";
+    in-out property <bool> capture-transparent-enabled: false;
+    in-out property <bool> capture-transparent-active: false;
+    in-out property <bool> capture-windivert-detected: false;
+    in-out property <int> capture-steered-packets: 0;
+    in-out property <int> capture-bypassed-packets: 0;
+    in-out property <string> capture-status-note: "Only enabled apps are steered; all other Windows processes stay untouched.";
+    in-out property <string> system-status-label: "System Active";
+    in-out property <string> system-status-tone: "ok"; // "ok" | "warn" | "alert"
+    in-out property <string> steering-mode: "split"; // "split" | "failover" | "burst"
+    in-out property <bool> in-failover: false;
+    in-out property <string> active-tier1-label: "Lifi";
+    in-out property <string> active-tier2-label: "Platinum Index";
+    in-out property <string> recovery-note: "";
+    in-out property <string> total-bitrate-text: "18.4 Mbps";
+    in-out property <string> total-inbound-text: "0 kbps";
+    in-out property <int> config-revision: 1;
+    in-out property <int> dante-excluded-nics: 1;
+    in-out property <int> dante-excluded-procs: 5;
+    in-out property <int> dante-bypassed-frames: 0;
+    in-out property <string> dante-processes-text: "DanteVirtualSoundcard.exe, DanteControlMonitor.exe, DanteController.exe, ConMon.exe, AudinateDanteService.exe";
+    in-out property <string> dante-ports-text: "319, 320, 4440, 4444, 4455, 5353, 8700, 8800, 14336, 14337";
+    in-out property <string> local-cidrs-text: "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8";
+    in-out property <string> policy-loss-failover: "4.0";
+    in-out property <string> policy-rtt-failover: "180";
+    in-out property <string> policy-missed-down: "3";
+    in-out property <string> policy-recovery-secs: "8";
+    in-out property <string> policy-tier2-kbps: "25000";
+
+    in-out property <[IngestItem]> ingests: [
+        {
+            stream-id: 1,
+            name: "vMix -> Castr (SRT/UDP)",
+            protocol: "UDP",
+            listen-addr: "127.0.0.1:19001",
+            app-exe: "vMix64.exe",
+            is-tier1: true,
+            active-wan: "Lifi",
+            tx-packets: 0,
+            rx-packets: 0,
+        },
+        {
+            stream-id: 2,
+            name: "OBS -> Castr (SRT/UDP)",
+            protocol: "UDP",
+            listen-addr: "127.0.0.1:19002",
+            app-exe: "obs64.exe",
+            is-tier1: true,
+            active-wan: "Lifi",
+            tx-packets: 0,
+            rx-packets: 0,
+        },
+        {
+            stream-id: 3,
+            name: "Mixlr / SAM Audio",
+            protocol: "TCP",
+            listen-addr: "127.0.0.1:19003",
+            app-exe: "Mixlr.exe",
+            is-tier1: true,
+            active-wan: "Lifi",
+            tx-packets: 0,
+            rx-packets: 0,
+        },
+    ];
+
+    in-out property <[WanItem]> wans: [
+        {
+            id: "lifi",
+            name: "Lifi",
+            interface-name: "Ethernet (Aurora R16 NIC 1)",
+            local-ip: "192.168.10.24",
+            enabled: true,
+            is-primary: true,
+            is-secondary: false,
+            status-label: "Primary Active",
+            status-tone: "ok",
+            rtt-text: "14.2 ms",
+            jitter-text: "1.1 ms",
+            loss-text: "0.0%",
+            bitrate-text: "14.8 Mbps",
+            quality-score: 94.0,
+        },
+        {
+            id: "platinum-index",
+            name: "Platinum Index",
+            interface-name: "Ethernet 2 (USB-C 2.5GbE)",
+            local-ip: "192.168.20.18",
+            enabled: true,
+            is-primary: false,
+            is-secondary: true,
+            status-label: "Standby · Tier 2",
+            status-tone: "cyan",
+            rtt-text: "13.6 ms",
+            jitter-text: "1.4 ms",
+            loss-text: "0.0%",
+            bitrate-text: "3.6 Mbps",
+            quality-score: 76.0,
+        },
+    ];
+
+    in-out property <[NicCandidate]> detected-nics: [
+        { name: "Ethernet", ipv4: "192.168.10.24", is-dante-excluded: false, exclusion-reason: "" },
+        { name: "Ethernet 2", ipv4: "192.168.20.18", is-dante-excluded: false, exclusion-reason: "" },
+        { name: "Wi-Fi 6E", ipv4: "192.168.50.112", is-dante-excluded: false, exclusion-reason: "" },
+        { name: "Dante Audio VLAN", ipv4: "169.254.18.40", is-dante-excluded: true, exclusion-reason: "Dante/Audio keyword 'dante'" },
+    ];
+
+    in-out property <[AppItem]> apps: [
+        {
+            display-name: "vMix",
+            exe-name: "vMix64.exe",
+            exe-path: "C:\\Program Files (x86)\\vMix\\vMix64.exe",
+            category: "Video · Castr (YT/FB/X/TG)",
+            icon-kind: "vmix",
+            has-native-icon: false,
+            tunneled: true,
+            running: true,
+            pid-count: 1,
+            is-preset: true,
+        },
+        {
+            display-name: "OBS Studio",
+            exe-name: "obs64.exe",
+            exe-path: "C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe",
+            category: "Video · Castr (IG/TikTok)",
+            icon-kind: "obs",
+            has-native-icon: false,
+            tunneled: true,
+            running: true,
+            pid-count: 1,
+            is-preset: true,
+        },
+        {
+            display-name: "Mixlr",
+            exe-name: "Mixlr.exe",
+            exe-path: "C:\\Users\\Studio\\AppData\\Local\\Programs\\Mixlr\\Mixlr.exe",
+            category: "Audio · Live Radio",
+            icon-kind: "mixlr",
+            has-native-icon: false,
+            tunneled: true,
+            running: false,
+            pid-count: 0,
+            is-preset: true,
+        },
+        {
+            display-name: "SAM Broadcaster",
+            exe-name: "SAMBC.exe",
+            exe-path: "C:\\Program Files (x86)\\SpacialAudio\\SAMBC\\SAMBC.exe",
+            category: "Audio · Broadcast Automation",
+            icon-kind: "sam",
+            has-native-icon: false,
+            tunneled: true,
+            running: false,
+            pid-count: 0,
+            is-preset: true,
+        },
+    ];
+
+    in-out property <[string]> running-candidates: [
+        "chrome.exe",
+        "Zoom.exe",
+        "Discord.exe",
+        "vlc.exe",
+        "ffmpeg.exe",
+    ];
+
+    in-out property <[EventItem]> events: [
+        { timestamp: "19:42:08", severity: "ok", message: "Switched Tier 1 broadcast to Lifi (Primary · 14.2 ms RTT)" },
+        { timestamp: "19:41:55", severity: "info", message: "Signal quality stable on Platinum Index (Jitter: 1.4 ms · Standby armed)" },
+        { timestamp: "19:41:50", severity: "ok", message: "Dante Virtual Soundcard isolated on local LAN/VLAN (0 WAN intercepts)" },
+    ];
+}
+
+export global Logic {
+    callback toggle-app-tunnel(string, bool);
+    callback add-app-rule(string, string);
+    callback remove-app-rule(string);
+    callback add-wan-link(string, string, string);
+    callback remove-wan-link(string);
+    callback reorder-wan(string, bool);
+    callback toggle-wan-enabled(string, bool);
+    callback set-primary-wan(string);
+    callback set-secondary-wan(string);
+    callback set-steering-mode(string);
+    callback update-relay-endpoint(string);
+    callback update-relay-auth-token(string);
+    callback set-transparent-capture(bool);
+    callback update-policy-thresholds(string, string, string, string, string);
+    callback relay-fetch-status();
+    callback relay-upsert-target(string, string, string, string);
+    callback relay-remove-target(int);
+    callback relay-update-reorder(string, string);
+    callback refresh-interfaces();
+    callback refresh-processes();
+    callback clear-events();
+}

@@ -1,0 +1,394 @@
+// WinUI 3 Cloud Relay & Streams Page — Relay endpoint, live Castr target hot-loading, and local ingests
+
+import { Theme } from "../theme.slint";
+import { AppData, Logic } from "../types.slint";
+import {
+    FluentButton,
+    FluentBadge,
+    FluentCard,
+    FluentSectionHeader,
+    FluentTextBox,
+} from "../components/fluent_controls.slint";
+
+export component RelayView inherits VerticalLayout {
+    in-out property <string> relay-draft: AppData.relay-endpoint;
+    in-out property <string> relay-auth-draft: "";
+    in-out property <string> castr-id-draft: "1";
+    in-out property <string> castr-name-draft: "Castr Primary";
+    in-out property <string> castr-proto-draft: "udp";
+    in-out property <string> castr-addr-draft: "";
+
+    spacing: 16px;
+    alignment: start;
+
+    // WinUI 3 Page Title & Actions
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: space-between;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: "Cloud Relay & Streams";
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            Text {
+                text: "Manage your Amazon Linux / OCI cloud relay connection, live Castr targets, and local encoder ingests.";
+                font-size: Theme.font-body;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            VerticalLayout {
+                alignment: center;
+                FluentBadge {
+                    show-dot: true;
+                    label: AppData.remote-relay-synced
+                        ? "Synced · Rev #\{AppData.remote-relay-rev} · \{AppData.remote-relay-uptime}"
+                        : "Awaiting Relay Sync";
+                    tone: AppData.remote-relay-synced ? "ok" : "warn";
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FluentButton {
+                    has-icon: true;
+                    icon: @image-url("../icons/refresh.svg");
+                    label: "Sync Relay";
+                    clicked => { Logic.relay-fetch-status(); }
+                }
+            }
+        }
+    }
+
+    // Relay Endpoint & Authentication Settings Card
+    FluentCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            FluentSectionHeader {
+                title: "Relay Endpoint & Authentication";
+                subtitle: "Updates apply live without dropping active broadcast streams (Config Rev #\{AppData.config-revision}).";
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text { text: "Relay Host & Port"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox {
+                        text <=> root.relay-draft;
+                        placeholder: "ec2-ip-or-host:41000";
+                        accepted(val) => { Logic.update-relay-endpoint(val); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: end;
+                    FluentButton {
+                        variant: "accent";
+                        label: "Apply Live";
+                        clicked => { Logic.update-relay-endpoint(root.relay-draft); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text { text: "Pre-Shared Auth Token"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox {
+                        is-password: true;
+                        text <=> root.relay-auth-draft;
+                        placeholder: AppData.relay-auth-configured
+                            ? "Token configured — enter new token to replace"
+                            : "Optional pre-shared token matching linux-relay.toml";
+                        accepted(val) => {
+                            Logic.update-relay-auth-token(val);
+                            root.relay-auth-draft = "";
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: end;
+                    FluentButton {
+                        label: "Set Token";
+                        clicked => {
+                            Logic.update-relay-auth-token(root.relay-auth-draft);
+                            root.relay-auth-draft = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Live Remote Castr Target Manager
+    FluentSectionHeader {
+        title: "Remote Castr Targets (\{AppData.remote-targets.length})";
+        subtitle: "Hot-load or edit SRT / RTMP destinations on the running Linux cloud relay with zero restart.";
+    }
+
+    FluentCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            // Add / Edit Target Form
+            Rectangle {
+                border-radius: Theme.radius-control;
+                border-width: 1px;
+                border-color: Theme.card-stroke;
+                background: Theme.card-bg-secondary;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            width: 68px;
+                            spacing: 4px;
+                            Text { text: "Stream ID"; font-size: 11px; color: Theme.text-tertiary; }
+                            FluentTextBox {
+                                text <=> root.castr-id-draft;
+                                placeholder: "1";
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Target Label"; font-size: 11px; color: Theme.text-tertiary; }
+                            FluentTextBox {
+                                text <=> root.castr-name-draft;
+                                placeholder: "e.g. Castr Primary (vMix)";
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text { text: "Protocol"; font-size: 11px; color: Theme.text-tertiary; }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                FluentButton {
+                                    label: "UDP / SRT";
+                                    active: root.castr-proto-draft == "udp";
+                                    clicked => { root.castr-proto-draft = "udp"; }
+                                }
+                                FluentButton {
+                                    label: "TCP / RTMP";
+                                    active: root.castr-proto-draft == "tcp";
+                                    clicked => { root.castr-proto-draft = "tcp"; }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            Text { text: "Remote Ingest Address"; font-size: 11px; color: Theme.text-tertiary; }
+                            FluentTextBox {
+                                text <=> root.castr-addr-draft;
+                                placeholder: "us-east.castr.io:9000";
+                                accepted(_) => {
+                                    if root.castr-addr-draft != "" {
+                                        Logic.relay-upsert-target(
+                                            root.castr-id-draft,
+                                            root.castr-name-draft,
+                                            root.castr-proto-draft,
+                                            root.castr-addr-draft,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: end;
+                            FluentButton {
+                                variant: "accent";
+                                label: "Push Target Live";
+                                enabled: root.castr-addr-draft != "";
+                                clicked => {
+                                    if root.castr-addr-draft != "" {
+                                        Logic.relay-upsert-target(
+                                            root.castr-id-draft,
+                                            root.castr-name-draft,
+                                            root.castr-proto-draft,
+                                            root.castr-addr-draft,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Active Remote Targets List
+            VerticalLayout {
+                spacing: 0px;
+
+                for rt[idx] in AppData.remote-targets : VerticalLayout {
+                    if idx > 0 : Rectangle {
+                        height: 1px;
+                        background: Theme.divider;
+                    }
+
+                    HorizontalLayout {
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 3px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Text {
+                                    text: "#\{rt.stream-id}  \{rt.name}";
+                                    font-size: Theme.font-body;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                                FluentBadge {
+                                    label: rt.protocol;
+                                    tone: "info";
+                                }
+                            }
+
+                            Text {
+                                text: "\{rt.remote-addr}  ·  Emitted: \{rt.emitted-packets} pkts  ·  Path switches: \{rt.path-switches}  ·  Out: \{rt.out-kb} KB / In: \{rt.in-kb} KB";
+                                font-size: Theme.font-caption;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                FluentButton {
+                                    compact: true;
+                                    label: "Edit";
+                                    clicked => {
+                                        root.castr-id-draft = "\{rt.stream-id}";
+                                        root.castr-name-draft = rt.name;
+                                        root.castr-proto-draft = rt.protocol == "TCP" ? "tcp" : "udp";
+                                        root.castr-addr-draft = rt.remote-addr;
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                FluentButton {
+                                    compact: true;
+                                    variant: "danger";
+                                    label: "Remove";
+                                    clicked => { Logic.relay-remove-target(rt.stream-id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Active Local Broadcast Ingests
+    FluentSectionHeader {
+        title: "Local Encoder Ingests (\{AppData.ingests.length})";
+        subtitle: "Localhost listeners receiving streams from vMix, OBS, Mixlr, and SAM Broadcaster.";
+    }
+
+    FluentCard {
+        VerticalLayout {
+            spacing: 0px;
+
+            for ing[idx] in AppData.ingests : VerticalLayout {
+                if idx > 0 : Rectangle {
+                    height: 1px;
+                    background: Theme.divider;
+                }
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: "#\{ing.stream-id}  \{ing.name}";
+                                font-size: Theme.font-body;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                            FluentBadge {
+                                label: ing.protocol;
+                                tone: "neutral";
+                            }
+                        }
+
+                        Text {
+                            text: "Listen: \{ing.listen-addr}  ·  Process: \{ing.app-exe}  ·  Active Path: \{ing.active-wan}";
+                            font-size: Theme.font-caption;
+                            color: Theme.text-secondary;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: "TX \{ing.tx-packets}  /  RX \{ing.rx-packets}";
+                                font-size: Theme.font-caption;
+                                color: Theme.text-tertiary;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            FluentBadge {
+                                label: ing.is-tier1 ? "Tier 1" : "Tier 2";
+                                tone: ing.is-tier1 ? "ok" : "info";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

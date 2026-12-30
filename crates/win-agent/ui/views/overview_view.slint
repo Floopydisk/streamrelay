@@ -1,0 +1,579 @@
+// WinUI 3 Overview Page — Executive operational summary, live WANs, quick app toggles & recent events
+
+import { Theme } from "../theme.slint";
+import { AppData, Logic } from "../types.slint";
+import {
+    FluentButton,
+    FluentBadge,
+    FluentCard,
+    FluentInfoBar,
+    FluentKpiTile,
+    FluentSectionHeader,
+    FluentToggleSwitch,
+    ActualAppIcon,
+} from "../components/fluent_controls.slint";
+import { WanChannelCard } from "../components/wan_card.slint";
+
+export component OverviewView inherits VerticalLayout {
+    in property <bool> is-wide: true;
+    callback navigate(string);
+
+    spacing: 16px;
+    alignment: start;
+
+    // WinUI 3 Page Title & Command Row
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: space-between;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: "Overview";
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            Text {
+                text: "Dual-ISP broadcast steering telemetry, active links, and per-application routing.";
+                font-size: Theme.font-body;
+                color: Theme.text-secondary;
+                overflow: elide;
+            }
+        }
+
+        // Steering mode segmented command bar + Refresh
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: end;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 32px;
+                    border-radius: Theme.radius-control;
+                    border-width: 1px;
+                    border-color: Theme.control-stroke;
+                    background: Theme.card-bg-secondary;
+
+                    HorizontalLayout {
+                        padding: 2px;
+                        spacing: 2px;
+
+                        FluentButton {
+                            compact: true;
+                            variant: "subtle";
+                            label: "Split";
+                            active: AppData.steering-mode == "split";
+                            clicked => { Logic.set-steering-mode("split"); }
+                        }
+                        FluentButton {
+                            compact: true;
+                            variant: "subtle";
+                            label: "Failover";
+                            active: AppData.steering-mode == "failover";
+                            clicked => { Logic.set-steering-mode("failover"); }
+                        }
+                        FluentButton {
+                            compact: true;
+                            variant: "subtle";
+                            label: "Burst";
+                            active: AppData.steering-mode == "burst";
+                            clicked => { Logic.set-steering-mode("burst"); }
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FluentButton {
+                    has-icon: true;
+                    icon: @image-url("../icons/refresh.svg");
+                    label: "Refresh";
+                    clicked => {
+                        Logic.refresh-interfaces();
+                        Logic.refresh-processes();
+                    }
+                }
+            }
+        }
+    }
+
+    // Contextual WinUI 3 InfoBars (shown only when failover, recovery, or relay disconnect occurs)
+    if AppData.in-failover : FluentInfoBar {
+        severity: "warn";
+        title: "Failover Active — Tier 1 broadcast steered to \{AppData.active-tier1-label}";
+        message: AppData.recovery-note != ""
+            ? AppData.recovery-note
+            : "Primary WAN link degraded or unavailable. Automatic anti-flapping hysteresis is monitoring recovery.";
+    }
+
+    if !AppData.in-failover && AppData.recovery-note != "" : FluentInfoBar {
+        severity: "info";
+        title: AppData.recovery-note;
+        message: "Holding active streams on standby path until stability window completes.";
+    }
+
+    if !AppData.relay-connected : FluentInfoBar {
+        severity: "alert";
+        title: "Cloud Relay Unreachable (\{AppData.relay-endpoint})";
+        message: "Verify relay endpoint and pre-shared authentication token in Cloud Relay settings.";
+    }
+
+    // KPI Summary Strip (4 flat WinUI 3 metric tiles)
+    if root.is-wide : HorizontalLayout {
+        spacing: 12px;
+
+        FluentKpiTile {
+            label: "Active Tier 1 Path";
+            value: AppData.active-tier1-label;
+            sublabel: "Tier 2: \{AppData.active-tier2-label}";
+            value-color: AppData.in-failover ? Theme.caution-fg : Theme.text-primary;
+            has-icon: true;
+            icon: @image-url("../icons/signal.svg");
+            icon-color: AppData.in-failover ? Theme.caution-fg : Theme.success-fg;
+        }
+
+        FluentKpiTile {
+            label: "Total Outbound";
+            value: AppData.total-bitrate-text;
+            sublabel: "Inbound: \{AppData.total-inbound-text}";
+            has-icon: true;
+            icon: @image-url("../icons/activity.svg");
+            icon-color: Theme.accent;
+        }
+
+        FluentKpiTile {
+            label: "Cloud Relay";
+            value: AppData.relay-connected ? "Connected" : "Offline";
+            sublabel: AppData.relay-endpoint;
+            value-color: AppData.relay-connected ? Theme.success-fg : Theme.critical-fg;
+            has-icon: true;
+            icon: @image-url("../icons/cloud.svg");
+            icon-color: AppData.relay-connected ? Theme.success-fg : Theme.critical-fg;
+        }
+
+        FluentKpiTile {
+            label: "Dante Audio Isolation";
+            value: "Protected";
+            sublabel: "\{AppData.dante-excluded-nics} NIC · \{AppData.dante-excluded-procs} Processes · \{AppData.dante-bypassed-frames} bypassed";
+            value-color: Theme.success-fg;
+            has-icon: true;
+            icon: @image-url("../icons/shield.svg");
+            icon-color: Theme.success-fg;
+        }
+    }
+
+    if !root.is-wide : VerticalLayout {
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 10px;
+            FluentKpiTile {
+                label: "Active Tier 1 Path";
+                value: AppData.active-tier1-label;
+                sublabel: "Tier 2: \{AppData.active-tier2-label}";
+                value-color: AppData.in-failover ? Theme.caution-fg : Theme.text-primary;
+            }
+            FluentKpiTile {
+                label: "Total Outbound";
+                value: AppData.total-bitrate-text;
+                sublabel: "Inbound: \{AppData.total-inbound-text}";
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            FluentKpiTile {
+                label: "Cloud Relay";
+                value: AppData.relay-connected ? "Connected" : "Offline";
+                sublabel: AppData.relay-endpoint;
+                value-color: AppData.relay-connected ? Theme.success-fg : Theme.critical-fg;
+            }
+            FluentKpiTile {
+                label: "Dante Isolation";
+                value: "Protected";
+                sublabel: "\{AppData.dante-excluded-nics} NIC · \{AppData.dante-excluded-procs} Procs";
+                value-color: Theme.success-fg;
+            }
+        }
+    }
+
+    // Main Two-Column Content Grid (WAN Channels on left, Apps & Telemetry on right)
+    if root.is-wide : HorizontalLayout {
+        spacing: 16px;
+
+        // Left: WAN Channels
+        VerticalLayout {
+            horizontal-stretch: 12;
+            spacing: 12px;
+            alignment: start;
+
+            FluentSectionHeader {
+                title: "WAN Channels (\{AppData.wans.length})";
+                FluentButton {
+                    compact: true;
+                    variant: "subtle";
+                    label: "Manage WANs";
+                    clicked => { root.navigate("wans"); }
+                }
+            }
+
+            for wan in AppData.wans : WanChannelCard {
+                item: wan;
+            }
+
+            // Recent Telemetry Events Card
+            FluentSectionHeader {
+                title: "Recent Failover & Telemetry Events";
+                FluentButton {
+                    compact: true;
+                    variant: "subtle";
+                    label: "View full log";
+                    clicked => { root.navigate("logs"); }
+                }
+            }
+
+            FluentCard {
+                VerticalLayout {
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 0px;
+
+                    for ev[idx] in AppData.events : VerticalLayout {
+                        if idx < 5 : VerticalLayout {
+                            if idx > 0 : Rectangle {
+                                height: 1px;
+                                background: Theme.divider;
+                            }
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 9px;
+                                padding-bottom: 9px;
+                                spacing: 10px;
+                                alignment: start;
+
+                                VerticalLayout {
+                                    alignment: start;
+                                    padding-top: 5px;
+                                    Rectangle {
+                                        width: 7px;
+                                        height: 7px;
+                                        border-radius: 3.5px;
+                                        background:
+                                            ev.severity == "ok" ? Theme.success-fg
+                                            : ev.severity == "warn" ? Theme.caution-fg
+                                            : ev.severity == "alert" ? Theme.critical-fg
+                                            : Theme.info-fg;
+                                    }
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: ev.message;
+                                    font-size: Theme.font-caption;
+                                    color: Theme.text-primary;
+                                    wrap: word-wrap;
+                                }
+
+                                Text {
+                                    text: ev.timestamp;
+                                    font-size: 11px;
+                                    color: Theme.text-tertiary;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right: Broadcast Applications + Dante Isolation Link + Cloud Relay Quick Card
+        VerticalLayout {
+            horizontal-stretch: 10;
+            spacing: 12px;
+            alignment: start;
+
+            FluentSectionHeader {
+                title: "Broadcast Applications";
+                FluentButton {
+                    compact: true;
+                    variant: "subtle";
+                    label: "Manage apps";
+                    clicked => { root.navigate("apps"); }
+                }
+            }
+
+            FluentCard {
+                VerticalLayout {
+                    spacing: 0px;
+
+                    for app[idx] in AppData.apps : VerticalLayout {
+                        if idx > 0 : Rectangle {
+                            height: 1px;
+                            background: Theme.divider;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 11px;
+                            padding-bottom: 11px;
+                            spacing: 11px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                ActualAppIcon {
+                                    kind: app.icon-kind;
+                                    native-icon: app.native-icon;
+                                    has-native-icon: app.has-native-icon;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                alignment: center;
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    Text {
+                                        text: app.display-name;
+                                        font-size: Theme.font-body;
+                                        font-weight: 600;
+                                        color: Theme.text-primary;
+                                        vertical-alignment: center;
+                                    }
+                                    if app.running : FluentBadge {
+                                        label: "Running · \{app.pid-count}";
+                                        tone: "ok";
+                                    }
+                                }
+
+                                Text {
+                                    text: "\{app.exe-name}  ·  \{app.category}";
+                                    font-size: 11px;
+                                    color: Theme.text-secondary;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                FluentBadge {
+                                    label: app.tunneled ? "Tier 1" : "Tier 2";
+                                    tone: app.tunneled ? "info" : "neutral";
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                FluentToggleSwitch {
+                                    checked: app.tunneled;
+                                    toggled(val) => { Logic.toggle-app-tunnel(app.exe-name, val); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dante Audio Hard Bypass Settings-style navigation card
+            FluentSectionHeader {
+                title: "Audio & Relay Protection";
+            }
+
+            Rectangle {
+                vertical-stretch: 0;
+                border-radius: Theme.radius-card;
+                border-width: 1px;
+                border-color: Theme.card-stroke;
+                background: dante-ta.has-hover ? Theme.card-bg-hover : Theme.card-bg;
+
+                dante-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.navigate("isolation"); }
+                }
+
+                HorizontalLayout {
+                    padding: 14px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("../icons/shield.svg");
+                                width: 18px;
+                                height: 18px;
+                                colorize: Theme.success-fg;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: "Dante Virtual Soundcard & LAN Isolation";
+                                font-size: Theme.font-body;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: "Hard bypass enforced for \{AppData.dante-excluded-procs} processes and \{AppData.dante-excluded-nics} audio NIC.";
+                                font-size: Theme.font-caption;
+                                color: Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../icons/chevron-right.svg");
+                            width: 15px;
+                            height: 15px;
+                            colorize: Theme.text-tertiary;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 0;
+                border-radius: Theme.radius-card;
+                border-width: 1px;
+                border-color: Theme.card-stroke;
+                background: relay-ta.has-hover ? Theme.card-bg-hover : Theme.card-bg;
+
+                relay-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.navigate("relay"); }
+                }
+
+                HorizontalLayout {
+                    padding: 14px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("../icons/cloud.svg");
+                                width: 18px;
+                                height: 18px;
+                                colorize: AppData.remote-relay-synced ? Theme.accent : Theme.caution-fg;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: "Cloud Relay & Live Castr Targets";
+                                font-size: Theme.font-body;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: AppData.remote-relay-synced
+                                    ? "\{AppData.remote-targets.length} active targets · Rev #\{AppData.remote-relay-rev} · Uptime \{AppData.remote-relay-uptime}"
+                                    : "\{AppData.relay-endpoint} · \{AppData.remote-relay-status-msg}";
+                                font-size: Theme.font-caption;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../icons/chevron-right.svg");
+                            width: 15px;
+                            height: 15px;
+                            colorize: Theme.text-tertiary;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stacked layout on narrower viewports
+    if !root.is-wide : VerticalLayout {
+        spacing: 14px;
+
+        FluentSectionHeader {
+            title: "WAN Channels (\{AppData.wans.length})";
+            FluentButton {
+                compact: true;
+                variant: "subtle";
+                label: "Manage WANs";
+                clicked => { root.navigate("wans"); }
+            }
+        }
+
+        for wan in AppData.wans : WanChannelCard {
+            item: wan;
+        }
+
+        FluentSectionHeader {
+            title: "Broadcast Applications";
+            FluentButton {
+                compact: true;
+                variant: "subtle";
+                label: "Manage apps";
+                clicked => { root.navigate("apps"); }
+            }
+        }
+
+        FluentCard {
+            VerticalLayout {
+                spacing: 0px;
+                for app[idx] in AppData.apps : VerticalLayout {
+                    if idx > 0 : Rectangle { height: 1px; background: Theme.divider; }
+                    HorizontalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+                        ActualAppIcon {
+                            kind: app.icon-kind;
+                            native-icon: app.native-icon;
+                            has-native-icon: app.has-native-icon;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            alignment: center;
+                            Text {
+                                text: app.display-name;
+                                font-size: Theme.font-body;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: app.exe-name;
+                                font-size: 11px;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            FluentToggleSwitch {
+                                checked: app.tunneled;
+                                toggled(val) => { Logic.toggle-app-tunnel(app.exe-name, val); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

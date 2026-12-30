@@ -1,0 +1,320 @@
+// WinUI 3 WAN Links Page — Live dual/multi-ISP link management, steering mode, and host NIC discovery
+
+import { Theme } from "../theme.slint";
+import { AppData, Logic } from "../types.slint";
+import {
+    FluentButton,
+    FluentBadge,
+    FluentCard,
+    FluentSectionHeader,
+    FluentTextBox,
+} from "../components/fluent_controls.slint";
+import { WanChannelCard } from "../components/wan_card.slint";
+
+export component WansView inherits VerticalLayout {
+    in-out property <bool> show-add-wan: false;
+    in-out property <string> new-wan-name: "";
+    in-out property <string> new-wan-iface: "";
+    in-out property <string> new-wan-ip: "";
+
+    spacing: 16px;
+    alignment: start;
+
+    // WinUI 3 Page Title & Actions
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: space-between;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: "WAN Links";
+                font-size: Theme.font-title;
+                font-weight: 600;
+                color: Theme.text-primary;
+            }
+            Text {
+                text: "Configure primary and secondary ISP channels, live socket bindings, and failover priority.";
+                font-size: Theme.font-body;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+
+            VerticalLayout {
+                alignment: center;
+                FluentButton {
+                    has-icon: true;
+                    icon: @image-url("../icons/refresh.svg");
+                    label: "Scan Adapters";
+                    clicked => { Logic.refresh-interfaces(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FluentButton {
+                    variant: root.show-add-wan ? "standard" : "accent";
+                    has-icon: !root.show-add-wan;
+                    icon: @image-url("../icons/plus.svg");
+                    label: root.show-add-wan ? "Cancel" : "Add WAN Link";
+                    clicked => { root.show-add-wan = !root.show-add-wan; }
+                }
+            }
+        }
+    }
+
+    // Steering Mode Settings Card
+    FluentCard {
+        HorizontalLayout {
+            padding: 16px;
+            spacing: 14px;
+            alignment: space-between;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 3px;
+                Text {
+                    text: "Dual-ISP Steering Mode";
+                    font-size: Theme.font-body-large;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                }
+                Text {
+                    text: AppData.steering-mode == "split"
+                        ? "Primary carries Tier 1 broadcast traffic while Secondary handles Tier 2 and stands ready for instant failover."
+                        : AppData.steering-mode == "failover"
+                        ? "All broadcast traffic stays on Primary; Secondary remains armed strictly for automatic failover."
+                        : "Duplicates critical packets across both WAN paths whenever primary loss or latency crosses burst thresholds.";
+                    font-size: Theme.font-caption;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+
+                VerticalLayout {
+                    alignment: center;
+                    FluentButton {
+                        label: "Split";
+                        active: AppData.steering-mode == "split";
+                        clicked => { Logic.set-steering-mode("split"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    FluentButton {
+                        label: "Failover Only";
+                        active: AppData.steering-mode == "failover";
+                        clicked => { Logic.set-steering-mode("failover"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    FluentButton {
+                        label: "Burst Redundancy";
+                        active: AppData.steering-mode == "burst";
+                        clicked => { Logic.set-steering-mode("burst"); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Expandable Hot-Add WAN Form
+    if root.show-add-wan : FluentCard {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            alignment: start;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "Add WAN Connection (Zero-Restart Bind)";
+                    font-size: Theme.font-body-large;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                }
+                Text {
+                    text: "Select a detected network adapter below or enter interface details manually.";
+                    font-size: Theme.font-caption;
+                    color: Theme.text-secondary;
+                }
+            }
+
+            // Quick-select detected adapters
+            if AppData.detected-nics.length > 0 : HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+
+                for nic in AppData.detected-nics : FluentButton {
+                    compact: true;
+                    enabled: !nic.is-dante-excluded;
+                    label: nic.is-dante-excluded ? "Locked: \{nic.name}" : "\{nic.name} (\{nic.ipv4})";
+                    clicked => {
+                        root.new-wan-iface = nic.name;
+                        root.new-wan-ip = nic.ipv4;
+                        if root.new-wan-name == "" {
+                            root.new-wan-name = nic.name;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+
+                VerticalLayout {
+                    horizontal-stretch: 2;
+                    spacing: 4px;
+                    Text { text: "ISP / Channel Name"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox {
+                        text <=> root.new-wan-name;
+                        placeholder: "e.g. Starlink, Fiber Backup";
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 2;
+                    spacing: 4px;
+                    Text { text: "Network Adapter"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox {
+                        text <=> root.new-wan-iface;
+                        placeholder: "e.g. Ethernet 2";
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 2;
+                    spacing: 4px;
+                    Text { text: "Bind IPv4 Address"; font-size: Theme.font-caption; color: Theme.text-secondary; }
+                    FluentTextBox {
+                        text <=> root.new-wan-ip;
+                        placeholder: "0.0.0.0 (auto)";
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: end;
+                    FluentButton {
+                        variant: "accent";
+                        label: "Bind Live";
+                        enabled: root.new-wan-name != "";
+                        clicked => {
+                            if root.new-wan-name != "" {
+                                Logic.add-wan-link(root.new-wan-name, root.new-wan-iface, root.new-wan-ip);
+                                root.new-wan-name = "";
+                                root.new-wan-iface = "";
+                                root.new-wan-ip = "";
+                                root.show-add-wan = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Active WAN Channels
+    FluentSectionHeader {
+        title: "Configured WAN Channels (\{AppData.wans.length})";
+        subtitle: "Priority order determines failover fallback sequence.";
+    }
+
+    VerticalLayout {
+        spacing: 10px;
+        for wan in AppData.wans : WanChannelCard {
+            item: wan;
+        }
+    }
+
+    // Detected Host Network Adapters Table
+    FluentSectionHeader {
+        title: "Detected Host Network Adapters";
+        subtitle: "Dante and audio VLAN adapters are automatically locked to prevent accidental WAN routing.";
+    }
+
+    FluentCard {
+        VerticalLayout {
+            spacing: 0px;
+
+            for nic[idx] in AppData.detected-nics : VerticalLayout {
+                if idx > 0 : Rectangle {
+                    height: 1px;
+                    background: Theme.divider;
+                }
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: nic.is-dante-excluded
+                                    ? @image-url("../icons/shield.svg")
+                                    : @image-url("../icons/network.svg");
+                                width: 16px;
+                                height: 16px;
+                                colorize: nic.is-dante-excluded ? Theme.success-fg : Theme.text-secondary;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: nic.name;
+                                font-size: Theme.font-body;
+                                font-weight: 600;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: nic.is-dante-excluded
+                                    ? "\{nic.ipv4}  ·  \{nic.exclusion-reason}"
+                                    : nic.ipv4;
+                                font-size: Theme.font-caption;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        if nic.is-dante-excluded : FluentBadge {
+                            label: "Dante Protected";
+                            tone: "ok";
+                        }
+                        if !nic.is-dante-excluded : FluentButton {
+                            compact: true;
+                            label: "Use as WAN";
+                            clicked => {
+                                root.new-wan-name = nic.name;
+                                root.new-wan-iface = nic.name;
+                                root.new-wan-ip = nic.ipv4;
+                                root.show-add-wan = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

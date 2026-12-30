@@ -1,0 +1,647 @@
+// Authentic Windows 11 / WinUI 3 (Fluent Design System 2) Reusable Control Library
+
+import { Theme } from "../theme.slint";
+
+// WinUI 3 Button: Standard, Accent, Subtle, and Danger variants
+export component FluentButton inherits Rectangle {
+    in property <string> label: "";
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <string> variant: "standard"; // "standard" | "accent" | "subtle" | "danger"
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <bool> compact: false;
+    callback clicked();
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: root.compact ? 28px : 32px;
+    border-radius: Theme.radius-control;
+    border-width: root.variant == "subtle" && !root.active ? 0px : 1px;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    background:
+        root.variant == "accent" ? (
+            ta.pressed ? Theme.accent-pressed
+            : ta.has-hover ? Theme.accent-hover
+            : Theme.accent
+        )
+        : root.variant == "danger" ? (
+            ta.pressed ? Theme.critical-bg
+            : ta.has-hover ? Theme.critical-bg
+            : Theme.control-fill
+        )
+        : root.variant == "subtle" ? (
+            root.active ? Theme.accent-subtle-bg
+            : ta.pressed ? Theme.subtle-pressed
+            : ta.has-hover ? Theme.subtle-hover
+            : transparent
+        )
+        : (
+            root.active ? Theme.accent-subtle-bg
+            : ta.pressed ? Theme.control-fill-pressed
+            : ta.has-hover ? Theme.control-fill-hover
+            : Theme.control-fill
+        );
+
+    border-color:
+        root.variant == "accent" ? Theme.accent
+        : root.variant == "danger" ? (ta.has-hover ? Theme.critical-border : Theme.control-stroke)
+        : root.active ? Theme.accent-subtle-border
+        : (ta.has-hover ? Theme.control-stroke-strong : Theme.control-stroke);
+
+    animate background { duration: 90ms; easing: ease-out; }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: root.label == "" ? 8px : (root.compact ? 10px : 12px);
+        padding-right: root.label == "" ? 8px : (root.compact ? 10px : 12px);
+        spacing: 6px;
+        alignment: center;
+
+        if root.has-icon : VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                width: root.compact ? 13px : 14px;
+                height: root.compact ? 13px : 14px;
+                colorize:
+                    root.variant == "accent" ? Theme.text-on-accent
+                    : root.variant == "danger" ? Theme.critical-fg
+                    : root.active ? Theme.accent-text
+                    : Theme.text-secondary;
+            }
+        }
+
+        if root.label != "" : Text {
+            text: root.label;
+            font-size: root.compact ? Theme.font-caption : Theme.font-body;
+            font-weight: root.variant == "accent" || root.active ? 600 : 400;
+            color:
+                root.variant == "accent" ? Theme.text-on-accent
+                : root.variant == "danger" ? Theme.critical-fg
+                : root.active ? Theme.accent-text
+                : Theme.text-primary;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// WinUI 3 Subtle Icon Button (AppBar / Toolbar / Hamburger)
+export component FluentIconButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <length> size: 32px;
+    in property <length> icon-size: 15px;
+    callback clicked();
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    width: root.size;
+    height: root.size;
+    border-radius: Theme.radius-control;
+    border-width: root.active ? 1px : 0px;
+    border-color: root.active ? Theme.accent-subtle-border : transparent;
+    background:
+        root.active ? Theme.accent-subtle-bg
+        : root.danger && ta.has-hover ? Theme.critical-bg
+        : ta.pressed ? Theme.subtle-pressed
+        : ta.has-hover ? Theme.subtle-hover
+        : transparent;
+
+    animate background { duration: 90ms; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Image {
+        source: root.icon;
+        width: root.icon-size;
+        height: root.icon-size;
+        colorize:
+            root.danger && ta.has-hover ? Theme.critical-fg
+            : root.active ? Theme.accent
+            : ta.has-hover ? Theme.text-primary
+            : Theme.text-secondary;
+    }
+}
+
+// WinUI 3 TextBox with signature 2px bottom accent focus bar
+export component FluentTextBox inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder: "";
+    in property <bool> is-password: false;
+    in property <bool> enabled: true;
+    callback accepted(string);
+
+    height: 32px;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: inp.has-focus ? Theme.control-stroke : Theme.control-stroke;
+    background: inp.has-focus ? Theme.input-fill-focus : Theme.input-fill;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-bottom: 1px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            if root.text == "" && root.placeholder != "" : Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                font-size: Theme.font-body;
+                color: Theme.text-tertiary;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            inp := TextInput {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.text;
+                enabled: root.enabled;
+                input-type: root.is-password ? InputType.password : InputType.text;
+                font-size: Theme.font-body;
+                color: Theme.text-primary;
+                selection-background-color: Theme.accent-subtle-bg;
+                selection-foreground-color: Theme.text-primary;
+                vertical-alignment: center;
+                accepted => { root.accepted(root.text); }
+            }
+        }
+    }
+
+    // Authentic WinUI 3 bottom hairline / focus accent indicator
+    Rectangle {
+        x: 0px;
+        y: parent.height - (inp.has-focus ? 2px : 1px);
+        width: parent.width;
+        height: inp.has-focus ? 2px : 1px;
+        background: inp.has-focus ? Theme.accent : Theme.control-bottom-stroke;
+    }
+}
+
+// WinUI 3 ToggleSwitch (40x20 pill track, crisp hollow Off state, solid Accent On state)
+export component FluentToggleSwitch inherits HorizontalLayout {
+    in property <bool> checked: false;
+    in property <bool> show-label: false;
+    in property <string> on-label: "On";
+    in property <string> off-label: "Off";
+    callback toggled(bool);
+
+    spacing: 8px;
+    alignment: center;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    if root.show-label : Text {
+        text: root.checked ? root.on-label : root.off-label;
+        font-size: Theme.font-body;
+        color: Theme.text-secondary;
+        vertical-alignment: center;
+    }
+
+    track := Rectangle {
+        width: 40px;
+        height: 20px;
+        border-radius: 10px;
+        border-width: root.checked ? 0px : 1px;
+        border-color: ta.has-hover ? Theme.text-primary : Theme.control-bottom-stroke;
+        background:
+            root.checked ? (ta.pressed ? Theme.accent-pressed : ta.has-hover ? Theme.accent-hover : Theme.accent)
+            : (ta.pressed ? Theme.subtle-pressed : ta.has-hover ? Theme.subtle-hover : transparent);
+
+        animate background { duration: 110ms; easing: ease-out; }
+
+        Rectangle {
+            width: ta.has-hover ? 14px : 12px;
+            height: ta.has-hover ? 14px : 12px;
+            y: (parent.height - self.height) / 2;
+            x: root.checked ? (parent.width - self.width - 4px) : 4px;
+            border-radius: self.height / 2;
+            background: root.checked ? Theme.text-on-accent : Theme.text-secondary;
+
+            animate x { duration: 120ms; easing: ease-out; }
+            animate width { duration: 90ms; easing: ease-out; }
+            animate height { duration: 90ms; easing: ease-out; }
+        }
+
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.toggled(!root.checked); }
+        }
+    }
+}
+
+// WinUI 3 Semantic Status Badge (restrained 4px corners, subtle tint, zero neon glow)
+export component FluentBadge inherits Rectangle {
+    in property <string> label;
+    in property <string> tone: "neutral"; // "ok" | "info" | "warn" | "alert" | "neutral"
+    in property <bool> show-dot: false;
+
+    property <color> fg:
+        root.tone == "ok" ? Theme.success-fg
+        : root.tone == "info" ? Theme.info-fg
+        : root.tone == "warn" ? Theme.caution-fg
+        : root.tone == "alert" ? Theme.critical-fg
+        : Theme.text-secondary;
+
+    property <color> bg:
+        root.tone == "ok" ? Theme.success-bg
+        : root.tone == "info" ? Theme.info-bg
+        : root.tone == "warn" ? Theme.caution-bg
+        : root.tone == "alert" ? Theme.critical-bg
+        : Theme.neutral-bg;
+
+    property <color> stroke:
+        root.tone == "ok" ? Theme.success-border
+        : root.tone == "info" ? Theme.info-border
+        : root.tone == "warn" ? Theme.caution-border
+        : root.tone == "alert" ? Theme.critical-border
+        : Theme.neutral-border;
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: 22px;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: root.stroke;
+    background: root.bg;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        alignment: center;
+
+        if root.show-dot : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.fg;
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.fg;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// WinUI 3 InfoBar (system alert / failover / informational banner)
+export component FluentInfoBar inherits Rectangle {
+    in property <string> title;
+    in property <string> message: "";
+    in property <string> severity: "info"; // "info" | "ok" | "warn" | "alert"
+
+    property <color> accent-fg:
+        root.severity == "ok" ? Theme.success-fg
+        : root.severity == "warn" ? Theme.caution-fg
+        : root.severity == "alert" ? Theme.critical-fg
+        : Theme.info-fg;
+
+    vertical-stretch: 0;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color:
+        root.severity == "ok" ? Theme.success-border
+        : root.severity == "warn" ? Theme.caution-border
+        : root.severity == "alert" ? Theme.critical-border
+        : Theme.info-border;
+    background:
+        root.severity == "ok" ? Theme.success-bg
+        : root.severity == "warn" ? Theme.caution-bg
+        : root.severity == "alert" ? Theme.critical-bg
+        : Theme.info-bg;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 10px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                background: root.accent-fg;
+                Image {
+                    source: @image-url("../icons/info.svg");
+                    width: 11px;
+                    height: 11px;
+                    colorize: Theme.dark ? #1a1a1a : #ffffff;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-size: Theme.font-body;
+                font-weight: 600;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+            }
+            if root.message != "" : Text {
+                text: root.message;
+                font-size: Theme.font-caption;
+                color: Theme.text-secondary;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+// WinUI 3 Thin ProgressBar (3px height)
+export component FluentProgressBar inherits Rectangle {
+    in property <float> value: 0.0; // 0.0 .. 100.0
+    in property <color> fill-color: Theme.accent;
+
+    height: 3px;
+    border-radius: 1.5px;
+    background: Theme.progress-track;
+    clip: true;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        height: parent.height;
+        width: parent.width * clamp(root.value, 0.0, 100.0) / 100.0;
+        border-radius: 1.5px;
+        background: root.fill-color;
+    }
+}
+
+// WinUI 3 Card container (8px corners, 1px subtle hairline stroke, flat elevated surface)
+export component FluentCard inherits Rectangle {
+    in property <bool> secondary: false;
+
+    vertical-stretch: 0;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.card-stroke;
+    background: root.secondary ? Theme.card-bg-secondary : Theme.card-bg;
+    clip: true;
+}
+
+// WinUI 3 NavigationViewItem with signature 3px left accent selection pill
+export component FluentNavItem inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> compact: false;
+    in property <bool> show-dot: false;
+    in property <color> dot-color: Theme.success-fg;
+    callback clicked();
+
+    vertical-stretch: 0;
+    height: 36px;
+    border-radius: Theme.radius-control;
+    background:
+        root.active ? Theme.subtle-hover
+        : ta.pressed ? Theme.subtle-pressed
+        : ta.has-hover ? Theme.subtle-hover
+        : transparent;
+
+    animate background { duration: 90ms; easing: ease-out; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    // Iconic Windows 11 left selection pill indicator (3px x 16px)
+    if root.active : Rectangle {
+        x: 0px;
+        y: (parent.height - 16px) / 2;
+        width: 3px;
+        height: 16px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+
+    HorizontalLayout {
+        padding-left: root.compact ? 0px : 12px;
+        padding-right: root.compact ? 0px : 10px;
+        spacing: 12px;
+        alignment: root.compact ? center : start;
+
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                width: 16px;
+                height: 16px;
+                colorize: root.active ? Theme.accent : (ta.has-hover ? Theme.text-primary : Theme.text-secondary);
+            }
+        }
+
+        if !root.compact : Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            font-size: Theme.font-body;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if !root.compact && root.show-dot : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: root.dot-color;
+            }
+        }
+    }
+}
+
+// WinUI 3 SelectorBar / Pivot Tab with 3px bottom accent indicator
+export component FluentPivotTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    horizontal-stretch: 0;
+    height: 34px;
+    border-radius: Theme.radius-control;
+    background: ta.has-hover && !root.active ? Theme.subtle-hover : transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: Theme.font-body;
+            font-weight: root.active ? 600 : 400;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.active : Rectangle {
+        x: 10px;
+        y: parent.height - 3px;
+        width: parent.width - 20px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+}
+
+// WinUI 3 KPI Summary Card (clean, structured, no decorative glows)
+export component FluentKpiTile inherits FluentCard {
+    in property <string> label;
+    in property <string> value;
+    in property <string> sublabel: "";
+    in property <color> value-color: Theme.text-primary;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <color> icon-color: Theme.text-secondary;
+
+    horizontal-stretch: 1;
+
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 4px;
+        alignment: start;
+
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: space-between;
+            Text {
+                text: root.label;
+                font-size: Theme.font-caption;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.has-icon : VerticalLayout {
+                alignment: center;
+                Image {
+                    source: root.icon;
+                    width: 14px;
+                    height: 14px;
+                    colorize: root.icon-color;
+                }
+            }
+        }
+
+        Text {
+            text: root.value;
+            font-size: 18px;
+            font-weight: 600;
+            color: root.value-color;
+            overflow: elide;
+        }
+
+        if root.sublabel != "" : Text {
+            text: root.sublabel;
+            font-size: 11px;
+            color: Theme.text-tertiary;
+            overflow: elide;
+        }
+    }
+}
+
+// WinUI 3 Section Title Bar
+export component FluentSectionHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle: "";
+
+    spacing: 8px;
+    alignment: space-between;
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 2px;
+        Text {
+            text: root.title;
+            font-size: Theme.font-body-large;
+            font-weight: 600;
+            color: Theme.text-primary;
+        }
+        if root.subtitle != "" : Text {
+            text: root.subtitle;
+            font-size: Theme.font-caption;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+        }
+    }
+
+    @children
+}
+
+// Native Windows .exe icon renderer with crisp fallback SVGs
+export component ActualAppIcon inherits Rectangle {
+    in property <string> kind: "custom";
+    in property <image> native-icon;
+    in property <bool> has-native-icon: false;
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    background: Theme.card-bg-secondary;
+    border-width: 1px;
+    border-color: Theme.card-stroke;
+
+    if root.has-native-icon : Image {
+        width: 24px;
+        height: 24px;
+        source: root.native-icon;
+        image-fit: contain;
+    }
+
+    if !root.has-native-icon : Image {
+        width: 26px;
+        height: 26px;
+        source:
+            root.kind == "vmix" ? @image-url("../icons/app-vmix.svg")
+            : root.kind == "obs" ? @image-url("../icons/app-obs.svg")
+            : root.kind == "mixlr" ? @image-url("../icons/app-mixlr.svg")
+            : root.kind == "sam" ? @image-url("../icons/app-sam.svg")
+            : root.kind == "vlc" ? @image-url("../icons/app-vlc.svg")
+            : @image-url("../icons/app-generic.svg");
+        image-fit: contain;
+    }
+}
