@@ -2,6 +2,7 @@ pub mod admin;
 pub mod codec;
 pub mod header;
 pub mod reorder;
+pub mod version;
 
 pub use admin::{
     ADMIN_STREAM_ID, RelayAdminRequest, RelayAdminResponse, RelayStreamTelemetry, RelayTargetSpec,
@@ -16,3 +17,7 @@ pub use header::{
     HEADER_LEN, MAGIC, PROTOCOL_VERSION, PacketFlags, PacketHeader, TrafficTier,
 };
 pub use reorder::{ReorderBuffer, ReorderConfig, ReorderMetrics};
+pub use version::{
+    HandshakeVersionStatus, PROTOCOL_CRATE_VERSION, SemVer, VersionCompatibilityError,
+    check_handshake_version, check_handshake_version_against,
+};

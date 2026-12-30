@@ -24,6 +24,7 @@ const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 #[derive(Debug, Parser)]
 #[command(
     name = "stream-bond-agent",
+    version,
     about = "Zero-restart Dual-ISP broadcast stream steering agent & Slint UI for Windows"
 )]
 struct Cli {

@@ -1,0 +1,254 @@
+name: Release Artifacts & Docker
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to build and attach artifacts to (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-artifacts-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-tag:
+    name: Verify Tag & Workspace Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Verify Git tag matches [workspace.package] version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          CARGO_VERSION="$(awk '
+            /^\[workspace\.package\]/{ in_pkg=1; next }
+            /^\[/{ in_pkg=0 }
+            in_pkg && /^version[[:space:]]*=/{
+              gsub(/.*=[[:space:]]*"/, ""); gsub(/".*/, ""); print; exit
+            }
+          ' Cargo.toml)"
+
+          if [[ -z "${CARGO_VERSION}" ]]; then
+            echo "::error::Could not parse [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [[ "${VERSION}" != "${CARGO_VERSION}" ]]; then
+            echo "::error::Tag '${TAG}' (version ${VERSION}) does not match Cargo.toml workspace version (${CARGO_VERSION})"
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "Verified lockstep release ${TAG} (workspace version ${CARGO_VERSION}, prerelease=${IS_PRERELEASE})"
+
+  build-windows:
+    name: Build Windows x64 Client, Installer & Relay
+    needs: verify-tag
+    runs-on: windows-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.tag }}
+
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows agent & single-EXE installer
+        shell: pwsh
+        run: |
+          ./deploy/windows/build-installer.ps1 -Version "${{ needs.verify-tag.outputs.version }}"
+
+      - name: Build Windows relay binary (x86_64-pc-windows-msvc)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc -p linux-relay --bin stream-bond-relay
+
+      - name: Package Windows release artifacts
+        shell: pwsh
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path release-staging | Out-Null
+
+          # 1. Single-EXE GUI Installer
+          Copy-Item -Force "dist\StreamBond-Setup-$env:VERSION-x64.exe" "release-staging\StreamBond-Setup-$env:VERSION-x64.exe"
+
+          # 2. Portable Windows Agent ZIP
+          $AgentDir = "staging-agent"
+          New-Item -ItemType Directory -Force -Path $AgentDir | Out-Null
+          Copy-Item -Force "target\release\stream-bond-agent.exe" "$AgentDir\stream-bond-agent.exe"
+          Copy-Item -Force "config\win-agent.toml" "$AgentDir\win-agent.toml"
+          Copy-Item -Force "README.md" "$AgentDir\README.md"
+          Compress-Archive -Path "$AgentDir\*" -DestinationPath "release-staging\stream-bond-agent-$env:TAG-x86_64-pc-windows-msvc.zip" -Force
+
+          # 3. Windows CLI Relay ZIP
+          $RelayDir = "staging-relay"
+          New-Item -ItemType Directory -Force -Path $RelayDir | Out-Null
+          Copy-Item -Force "target\x86_64-pc-windows-msvc\release\stream-bond-relay.exe" "$RelayDir\stream-bond-relay.exe"
+          Copy-Item -Force "config\linux-relay.toml" "$RelayDir\linux-relay.toml"
+          Copy-Item -Force "README.md" "$RelayDir\README.md"
+          Compress-Archive -Path "$RelayDir\*" -DestinationPath "release-staging\stream-bond-relay-$env:TAG-x86_64-pc-windows-msvc.zip" -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-artifacts
+          path: release-staging/*
+          if-no-files-found: error
+
+  build-linux-relay:
+    name: Build Linux x64 Headless Relay
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.tag }}
+
+      - name: Install Rust toolchain (x86_64-unknown-linux-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build headless stream-bond-relay binary
+        run: |
+          cargo build --release --target x86_64-unknown-linux-gnu -p linux-relay --bin stream-bond-relay
+
+      - name: Package Linux relay tarball
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-staging staging-linux-relay
+          cp target/x86_64-unknown-linux-gnu/release/stream-bond-relay staging-linux-relay/
+          cp config/linux-relay.toml staging-linux-relay/
+          cp deploy/amazon-linux/setup-relay.sh staging-linux-relay/
+          cp README.md staging-linux-relay/
+          tar -C staging-linux-relay -czf "release-staging/stream-bond-relay-${TAG}-x86_64-unknown-linux-gnu.tar.gz" .
+
+      - name: Upload Linux relay artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64-relay-artifacts
+          path: release-staging/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate SHA256SUMS & Publish GitHub Release
+    needs:
+      - verify-tag
+      - build-windows
+      - build-linux-relay
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all staged release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload artifacts and SHA256SUMS to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify-tag.outputs.tag }}
+          prerelease: ${{ needs.verify-tag.outputs.is_prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*
+
+  docker-relay:
+    name: Build & Push Relay Image to GHCR
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-tag.outputs.tag }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags & OCI labels)
+        id: docker_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/stream-bond-relay
+          tags: |
+            type=raw,value=${{ needs.verify-tag.outputs.tag }}
+            type=semver,pattern={{version}},value=${{ needs.verify-tag.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.verify-tag.outputs.tag }}
+            type=raw,value=latest,enable=${{ needs.verify-tag.outputs.is_prerelease == 'false' }}
+
+      - name: Build and push headless relay Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          labels: ${{ steps.docker_meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

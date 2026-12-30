@@ -32,6 +32,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Debug, Parser)]
 #[command(
     name = "StreamBond-Setup",
+    version,
     about = "Self-contained Windows installer for Stream.Bond Dual-ISP Broadcast Steering Agent"
 )]
 struct Cli {

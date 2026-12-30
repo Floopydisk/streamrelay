@@ -11,6 +11,7 @@
 #>
 [CmdletBinding()]
 param(
+    [string]$Version = "",
     [switch]$Offline,
     [switch]$DynamicCrt
 )
@@ -21,7 +22,16 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Push-Location $RepoRoot
 
 try {
-    $Version = "0.1.0"
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        $CargoToml = Get-Content -Raw (Join-Path $RepoRoot "Cargo.toml")
+        if ($CargoToml -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            $Version = $Matches[1]
+        } else {
+            throw "Could not parse [workspace.package] version from Cargo.toml"
+        }
+    }
+    Write-Host "==> Building Stream.Bond v$Version Windows release artifacts" -ForegroundColor Cyan
+
     $CargoArgs = @("build", "--release")
     if ($Offline) {
         $CargoArgs += "--offline"

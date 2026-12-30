@@ -11,6 +11,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "stream-bond-relay",
+    version,
     about = "Terminal-only multi-path UDP stream bonding relay for Amazon Linux / OCI"
 )]
 struct Cli {

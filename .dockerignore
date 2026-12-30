@@ -1,0 +1,14 @@
+# Exclude build outputs, git metadata, and GUI/Windows-only crates from Docker build context
+.git
+.github
+target
+dist
+docs
+deploy/windows
+crates/win-agent
+crates/win-installer
+crates/steering
+*.exe
+*.msi
+*.zip
+*.tar.gz

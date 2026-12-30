@@ -11,7 +11,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 license = "MIT"
+description = "Open-source Dual-ISP channel-bonding broadcast steering agent and cloud relay"
 
 [profile.release]
 opt-level = 3
