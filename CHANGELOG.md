@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/Floopydisk/streamrelay/compare/v0.1.2...v0.1.3) (2026-12-30)
+
+
+### Features
+
+* **relay:** add environment variable support for auth tokens and config ([77fb974](https://github.com/Floopydisk/streamrelay/commit/77fb974d64b415f1d86324000e4c8f7bda5c313a))
+
 ## [0.1.2](https://github.com/Floopydisk/streamrelay/compare/v0.1.1...v0.1.2) (2026-12-30)
 
 
