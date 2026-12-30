@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -20,6 +21,8 @@ jobs:
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      prs_created: ${{ steps.release.outputs.prs_created }}
+      pr_branch: ${{ steps.pr_meta.outputs.branch }}
     steps:
       - name: Run Release Please
         id: release
@@ -31,3 +34,48 @@ jobs:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+      - name: Extract open Release PR branch
+        id: pr_meta
+        if: ${{ steps.release.outputs.release_created != 'true' }}
+        env:
+          PR_JSON: ${{ steps.release.outputs.pr }}
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BRANCH=""
+          if [[ -n "${PR_JSON}" ]]; then
+            BRANCH="$(jq -r '.headBranchName // empty' <<< "${PR_JSON}")"
+          fi
+          if [[ -z "${BRANCH}" ]]; then
+            # Fallback for manual reruns when a Release Please PR is already open
+            BRANCH="$(gh pr list --repo "${GITHUB_REPOSITORY}" --state open --head "release-please--branches--main" --json headRefName --jq '.[0].headRefName // empty')"
+          fi
+          echo "branch=${BRANCH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout Release PR branch
+        if: ${{ steps.pr_meta.outputs.branch != '' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr_meta.outputs.branch }}
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        if: ${{ steps.pr_meta.outputs.branch != '' }}
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Regenerate Cargo.lock for workspace crates
+        if: ${{ steps.pr_meta.outputs.branch != '' }}
+        run: |
+          set -euo pipefail
+          cargo update --workspace
+          if git status --porcelain Cargo.lock | grep -q .; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.lock
+            git commit -m "chore(release): sync Cargo.lock workspace versions"
+            git push origin "HEAD:${{ steps.pr_meta.outputs.branch }}"
+          else
+            echo "Cargo.lock is already up to date with Cargo.toml"
+          fi

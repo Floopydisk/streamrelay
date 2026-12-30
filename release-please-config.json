@@ -26,6 +26,15 @@
         {
           "type": "generic",
           "path": "Cargo.toml"
+        },
+        {
+          "type": "json",
+          "path": "site/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "generic",
+          "path": "site/src/data/streamBondData.ts"
         }
       ]
     }
