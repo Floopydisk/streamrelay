@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -5,10 +7,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use steering::{LinkHealthState, SteeringMode, WanRole};
 use tokio::sync::{mpsc, watch};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use win_agent::app_icons::NativeIconCache;
 use win_agent::state::{AgentConfig, ControlCommand, LiveSnapshot, RuntimeState};
@@ -16,39 +18,212 @@ use win_agent::{config_watcher, dataplane};
 
 slint::include_modules!();
 
+const DEFAULT_WIN_AGENT_TOML: &str = include_str!("../../../config/win-agent.toml");
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "stream-bond-agent",
     about = "Zero-restart Dual-ISP broadcast stream steering agent & Slint UI for Windows"
 )]
 struct Cli {
-    /// Path to hot-reloadable win-agent.toml configuration file
-    #[arg(short, long, default_value = "config/win-agent.toml")]
-    config: PathBuf,
+    /// Path to hot-reloadable win-agent.toml configuration file.
+    /// Defaults to ./config/win-agent.toml if present, otherwise %APPDATA%\StreamBond\win-agent.toml.
+    #[arg(short, long)]
+    config: Option<PathBuf>,
 
     /// Run headless without opening the Slint desktop UI
     #[arg(long)]
     headless: bool,
 }
 
-fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+/// Keeps persistent `Rc<VecModel<T>>` instances alive so live 250ms telemetry updates mutate rows
+/// in-place via `set_row_data` instead of destroying & recreating Slint components (preserving
+/// open card menus, hover states, and eliminating 4Hz UI flicker).
+struct PersistentUiModels {
+    wans: Rc<VecModel<WanItem>>,
+    ingests: Rc<VecModel<IngestItem>>,
+    remote_targets: Rc<VecModel<RelayTargetItem>>,
+    detected_nics: Rc<VecModel<NicCandidate>>,
+    apps: Rc<VecModel<AppItem>>,
+    running_candidates: Rc<VecModel<SharedString>>,
+    events: Rc<VecModel<EventItem>>,
+    icon_cache: NativeIconCache,
+}
+
+impl PersistentUiModels {
+    fn attach(ui: &MainWindow) -> Self {
+        let data = ui.global::<AppData>();
+        let wans = Rc::new(VecModel::default());
+        let ingests = Rc::new(VecModel::default());
+        let remote_targets = Rc::new(VecModel::default());
+        let detected_nics = Rc::new(VecModel::default());
+        let apps = Rc::new(VecModel::default());
+        let running_candidates = Rc::new(VecModel::default());
+        let events = Rc::new(VecModel::default());
+
+        data.set_wans(ModelRc::from(Rc::clone(&wans)));
+        data.set_ingests(ModelRc::from(Rc::clone(&ingests)));
+        data.set_remote_targets(ModelRc::from(Rc::clone(&remote_targets)));
+        data.set_detected_nics(ModelRc::from(Rc::clone(&detected_nics)));
+        data.set_apps(ModelRc::from(Rc::clone(&apps)));
+        data.set_running_candidates(ModelRc::from(Rc::clone(&running_candidates)));
+        data.set_events(ModelRc::from(Rc::clone(&events)));
+
+        Self {
+            wans,
+            ingests,
+            remote_targets,
+            detected_nics,
+            apps,
+            running_candidates,
+            events,
+            icon_cache: NativeIconCache::default(),
+        }
+    }
+}
+
+fn sync_vec_model<T: Clone + 'static>(model: &VecModel<T>, next: Vec<T>) {
+    let cur_len = model.row_count();
+    let new_len = next.len();
+    let common = cur_len.min(new_len);
+    for (i, item) in next.into_iter().enumerate() {
+        if i < common {
+            model.set_row_data(i, item);
+        } else {
+            model.push(item);
+        }
+    }
+    while model.row_count() > new_len {
+        model.remove(model.row_count() - 1);
+    }
+}
+
+/// Win32 single-instance named mutex guard preventing duplicate agents from colliding on local ports.
+#[cfg(windows)]
+struct SingleInstanceGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl SingleInstanceGuard {
+    fn acquire() -> Option<Self> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+
+        let name: Vec<u16> = OsStr::new("Local\\StreamBondAgentSingleInstance")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+            if h.is_null() {
+                return Some(Self { handle: std::ptr::null_mut() });
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(h);
+                return None;
+            }
+            Some(Self { handle: h })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+fn resolve_config_path(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    let local_dev = PathBuf::from("config/win-agent.toml");
+    if local_dev.exists() {
+        return local_dev;
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let user_cfg = PathBuf::from(appdata)
+            .join("StreamBond")
+            .join("win-agent.toml");
+        if !user_cfg.exists() {
+            if let Some(parent) = user_cfg.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&user_cfg, DEFAULT_WIN_AGENT_TOML);
+        }
+        return user_cfg;
+    }
+    local_dev
+}
+
+fn init_logging(headless: bool) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if !headless && !cfg!(debug_assertions) {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let log_dir = PathBuf::from(local_app_data).join("StreamBond").join("logs");
+            if std::fs::create_dir_all(&log_dir).is_ok() {
+                let log_path = log_dir.join("stream-bond-agent.log");
+                // Rotate log file at 5 MB to prevent unbounded disk growth over long runs
+                if let Ok(meta) = std::fs::metadata(&log_path) {
+                    if meta.len() >= MAX_LOG_BYTES {
+                        let backup = log_dir.join("stream-bond-agent.log.old");
+                        let _ = std::fs::remove_file(&backup);
+                        let _ = std::fs::rename(&log_path, &backup);
+                    }
+                }
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log_path)
+                {
+                    let _ = tracing_subscriber::fmt()
+                        .with_env_filter(filter)
+                        .with_ansi(false)
+                        .with_target(false)
+                        .with_writer(std::sync::Mutex::new(file))
+                        .compact()
+                        .try_init();
+                    return;
+                }
+            }
+        }
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
         .with_target(false)
         .compact()
-        .init();
+        .try_init();
+}
 
+fn main() -> Result<()> {
     let cli = Cli::parse();
-    let initial_cfg = AgentConfig::load_or_default(&cli.config)?;
-    let state = Arc::new(RuntimeState::new(cli.config.clone(), initial_cfg));
+    init_logging(cli.headless);
+
+    #[cfg(windows)]
+    let _instance_guard = match SingleInstanceGuard::acquire() {
+        Some(g) => g,
+        None => {
+            warn!("Another Stream.Bond instance is already running; exiting duplicate launch cleanly.");
+            return Ok(());
+        }
+    };
+
+    let config_path = resolve_config_path(cli.config);
+    let initial_cfg = AgentConfig::load_or_default(&config_path)?;
+    let state = Arc::new(RuntimeState::new(config_path.clone(), initial_cfg));
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCommand>(256);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // Background Tokio runtime powers the zero-restart dataplane, UDP probing,
-    // bidirectional local stream ingests, and win-agent.toml file watcher.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("stream-bond-rt")
@@ -66,11 +241,15 @@ fn main() -> Result<()> {
         ) {
             warn!("config file watcher disabled: {err:#}");
         }
-        dataplane::run_dataplane(bg_state, cmd_rx, bg_shutdown).await;
+        // Crash-isolated dataplane task: logs any unexpected panic without killing the host or UI.
+        let handle = tokio::spawn(dataplane::run_dataplane(bg_state, cmd_rx, bg_shutdown));
+        if let Err(join_err) = handle.await {
+            error!("dataplane exited abnormally: {join_err}");
+        }
     });
 
     if cli.headless {
-        info!(config = %cli.config.display(), "running stream-bond-agent in headless mode");
+        info!(config = %config_path.display(), "running stream-bond-agent in headless mode");
         rt.block_on(async {
             let _ = tokio::signal::ctrl_c().await;
         });
@@ -78,26 +257,24 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Launch native Slint desktop control console on the main UI thread.
     let ui = MainWindow::new()?;
     wire_ui_callbacks(&ui, cmd_tx);
 
-    // Bridge live watch snapshots from the Tokio dataplane into Slint's event loop.
+    let models = Rc::new(RefCell::new(PersistentUiModels::attach(&ui)));
     let ui_weak = ui.as_weak();
     let mut snap_rx = state.subscribe_snapshots();
     let mut bridge_shutdown = shutdown_rx.clone();
 
-    thread_local! {
-        static ICON_CACHE: RefCell<NativeIconCache> = RefCell::new(NativeIconCache::default());
-    }
-
-    // Push initial snapshot immediately before loop starts
     let first_snap = snap_rx.borrow_and_update().clone();
     if !first_snap.relay_endpoint.is_empty() {
-        ICON_CACHE.with(|cache| {
-            apply_snapshot_to_ui(&ui, &first_snap, &mut cache.borrow_mut());
-        });
+        apply_snapshot_to_ui(&ui, &first_snap, &mut models.borrow_mut());
     }
+
+    // Store models in thread_local on the UI thread for zero-recreation in-place row updates.
+    thread_local! {
+        static UI_MODELS: RefCell<Option<Rc<RefCell<PersistentUiModels>>>> = const { RefCell::new(None) };
+    }
+    UI_MODELS.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&models)));
 
     rt.spawn(async move {
         loop {
@@ -115,8 +292,10 @@ fn main() -> Result<()> {
                     let weak = ui_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(window) = weak.upgrade() {
-                            ICON_CACHE.with(|cache| {
-                                apply_snapshot_to_ui(&window, &snap, &mut cache.borrow_mut());
+                            UI_MODELS.with(|slot| {
+                                if let Some(ref m) = *slot.borrow() {
+                                    apply_snapshot_to_ui(&window, &snap, &mut m.borrow_mut());
+                                }
                             });
                         }
                     });
@@ -237,6 +416,20 @@ fn wire_ui_callbacks(ui: &MainWindow, cmd_tx: mpsc::Sender<ControlCommand>) {
     }
     {
         let tx = cmd_tx.clone();
+        logic.on_update_relay_auth_token(move |token| {
+            let _ = tx.try_send(ControlCommand::UpdateRelayAuthToken {
+                auth_token: token.to_string(),
+            });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        logic.on_set_transparent_capture(move |enabled| {
+            let _ = tx.try_send(ControlCommand::SetTransparentCapture { enabled });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
         logic.on_update_policy_thresholds(move |loss, rtt, missed, recovery, tier2| {
             let loss_failover_pct = loss.trim().parse::<f64>().unwrap_or(4.0);
             let rtt_failover_ms = rtt.trim().parse::<f64>().unwrap_or(180.0);
@@ -249,6 +442,45 @@ fn wire_ui_callbacks(ui: &MainWindow, cmd_tx: mpsc::Sender<ControlCommand>) {
                 missed_probes_down,
                 recovery_stability_secs,
                 tier2_max_kbps,
+            });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        logic.on_relay_fetch_status(move || {
+            let _ = tx.try_send(ControlCommand::RelayFetchStatus);
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        logic.on_relay_upsert_target(move |id_str, name, protocol, remote_addr| {
+            let stream_id = id_str.trim().parse::<u32>().unwrap_or(1);
+            let _ = tx.try_send(ControlCommand::RelayUpsertTarget {
+                stream_id,
+                name: name.to_string(),
+                protocol: protocol.to_string(),
+                remote_addr: remote_addr.to_string(),
+            });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        logic.on_relay_remove_target(move |stream_id| {
+            if stream_id >= 0 {
+                let _ = tx.try_send(ControlCommand::RelayRemoveTarget {
+                    stream_id: stream_id as u32,
+                });
+            }
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        logic.on_relay_update_reorder(move |win_s, jit_s| {
+            let max_window = win_s.trim().parse::<usize>().unwrap_or(2048);
+            let max_jitter_delay_ms = jit_s.trim().parse::<u64>().unwrap_or(60);
+            let _ = tx.try_send(ControlCommand::RelayUpdateReorder {
+                max_window,
+                max_jitter_delay_ms,
             });
         });
     }
@@ -272,10 +504,11 @@ fn wire_ui_callbacks(ui: &MainWindow, cmd_tx: mpsc::Sender<ControlCommand>) {
     }
 }
 
-fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, icon_cache: &mut NativeIconCache) {
+fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, models: &mut PersistentUiModels) {
     let data = ui.global::<AppData>();
 
     data.set_relay_endpoint(snap.relay_endpoint.clone().into());
+    data.set_relay_auth_configured(snap.relay_auth_configured);
     data.set_relay_connected(snap.relay_connected);
     if !snap.system_status_label.is_empty() {
         data.set_system_status_label(snap.system_status_label.clone().into());
@@ -321,6 +554,24 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, icon_cache: &mut N
     data.set_policy_recovery_secs(snap.policy_recovery_stability_secs.to_string().into());
     data.set_policy_tier2_kbps(snap.policy_tier2_max_kbps.to_string().into());
 
+    // Remote Linux Relay Live State
+    data.set_remote_relay_synced(snap.remote_relay.synced);
+    data.set_remote_relay_uptime(format_uptime(snap.remote_relay.uptime_secs).into());
+    data.set_remote_relay_rev(snap.remote_relay.config_revision as i32);
+    data.set_remote_relay_jitter_ms(snap.remote_relay.max_jitter_delay_ms.to_string().into());
+    data.set_remote_relay_window(snap.remote_relay.max_window.to_string().into());
+    data.set_remote_relay_status_msg(snap.remote_relay.last_message.clone().into());
+
+    // Fail-Open Capture Engine Live State
+    data.set_capture_mode_label(snap.capture.mode_label.clone().into());
+    data.set_capture_proxy_addr(snap.capture.proxy_addr.clone().into());
+    data.set_capture_transparent_enabled(snap.capture.transparent_enabled);
+    data.set_capture_transparent_active(snap.capture.transparent_active);
+    data.set_capture_windivert_detected(snap.capture.windivert_detected);
+    data.set_capture_steered_packets(snap.capture.steered_packets as i32);
+    data.set_capture_bypassed_packets(snap.capture.bypassed_packets as i32);
+    data.set_capture_status_note(snap.capture.status_note.clone().into());
+
     let wan_items: Vec<WanItem> = snap
         .wans
         .iter()
@@ -360,7 +611,7 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, icon_cache: &mut N
             }
         })
         .collect();
-    data.set_wans(ModelRc::from(Rc::new(VecModel::from(wan_items))));
+    sync_vec_model(&models.wans, wan_items);
 
     let ingest_items: Vec<IngestItem> = snap
         .ingests
@@ -377,12 +628,36 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, icon_cache: &mut N
             rx_packets: ing.rx_packets as i32,
         })
         .collect();
-    data.set_ingests(ModelRc::from(Rc::new(VecModel::from(ingest_items))));
+    sync_vec_model(&models.ingests, ingest_items);
+
+    let remote_target_items: Vec<RelayTargetItem> = snap
+        .remote_relay
+        .targets
+        .iter()
+        .map(|t| {
+            let st = snap
+                .remote_relay
+                .streams
+                .iter()
+                .find(|s| s.stream_id == t.stream_id);
+            RelayTargetItem {
+                stream_id: t.stream_id as i32,
+                name: t.name.clone().into(),
+                protocol: t.protocol.to_ascii_uppercase().into(),
+                remote_addr: t.remote_addr.clone().into(),
+                emitted_packets: st.map(|s| s.packets_emitted as i32).unwrap_or(0),
+                path_switches: st.map(|s| s.path_switches as i32).unwrap_or(0),
+                out_kb: st.map(|s| (s.bytes_forwarded_out / 1024) as i32).unwrap_or(0),
+                in_kb: st.map(|s| (s.bytes_returned_in / 1024) as i32).unwrap_or(0),
+            }
+        })
+        .collect();
+    sync_vec_model(&models.remote_targets, remote_target_items);
 
     let nic_items: Vec<NicCandidate> = snap
         .detected_nics
         .iter()
-        .take(8)
+        .take(10)
         .map(|n| NicCandidate {
             name: n.name.clone().into(),
             ipv4: n.ipv4.clone().into(),
@@ -390,7 +665,7 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, icon_cache: &mut N
             exclusion_reason: n.exclusion_reason.clone().into(),
         })
         .collect();
-    data.set_detected_nics(ModelRc::from(Rc::new(VecModel::from(nic_items))));
+    sync_vec_model(&models.detected_nics, nic_items);
 
     let app_items: Vec<AppItem> = snap
         .apps
@@ -410,7 +685,7 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, icon_cache: &mut N
             } else {
                 "custom"
             };
-            let native_icon = icon_cache.get_or_extract(&a.exe_path);
+            let native_icon = models.icon_cache.get_or_extract(&a.exe_path);
             let has_native_icon = native_icon.is_some();
             AppItem {
                 display_name: a.display_name.clone().into(),
@@ -427,7 +702,7 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, icon_cache: &mut N
             }
         })
         .collect();
-    data.set_apps(ModelRc::from(Rc::new(VecModel::from(app_items))));
+    sync_vec_model(&models.apps, app_items);
 
     let candidates: Vec<SharedString> = snap
         .running_candidates
@@ -435,7 +710,7 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, icon_cache: &mut N
         .take(6)
         .map(|s| s.clone().into())
         .collect();
-    data.set_running_candidates(ModelRc::from(Rc::new(VecModel::from(candidates))));
+    sync_vec_model(&models.running_candidates, candidates);
 
     let ev_items: Vec<EventItem> = snap
         .events
@@ -447,7 +722,7 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, icon_cache: &mut N
             message: e.message.clone().into(),
         })
         .collect();
-    data.set_events(ModelRc::from(Rc::new(VecModel::from(ev_items))));
+    sync_vec_model(&models.events, ev_items);
 }
 
 fn format_bitrate(kbps: f64) -> String {
@@ -455,5 +730,15 @@ fn format_bitrate(kbps: f64) -> String {
         format!("{:.1} Mbps", kbps / 1000.0)
     } else {
         format!("{:.0} kbps", kbps)
+    }
+}
+
+fn format_uptime(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
     }
 }

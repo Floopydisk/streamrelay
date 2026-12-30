@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use chrono::Local;
+use proto::{RelayStreamTelemetry, RelayTargetSpec};
 use serde::{Deserialize, Serialize};
 use steering::{LinkHealthState, PolicyConfig, SteeringMode, WanRole};
 use tokio::sync::watch;
@@ -13,6 +14,8 @@ use tokio::sync::watch;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub relay: RelayConfig,
+    #[serde(default)]
+    pub capture: CaptureConfig,
     pub steering: SteeringConfig,
     pub exclusions: ExclusionConfig,
     #[serde(default)]
@@ -26,10 +29,36 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayConfig {
     pub endpoint: String,
+    #[serde(default)]
+    pub auth_token: String,
     #[serde(default = "default_probe_interval_ms")]
     pub probe_interval_ms: u64,
     #[serde(default = "default_probe_timeout_ms")]
     pub probe_timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureConfig {
+    #[serde(default = "default_proxy_addr")]
+    pub proxy_listen_addr: String,
+    #[serde(default)]
+    pub transparent_enabled: bool,
+    #[serde(default)]
+    pub windivert_dll_path: String,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            proxy_listen_addr: default_proxy_addr(),
+            transparent_enabled: false,
+            windivert_dll_path: String::new(),
+        }
+    }
+}
+
+fn default_proxy_addr() -> String {
+    "127.0.0.1:10808".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,7 +83,7 @@ pub struct SteeringConfig {
     pub tier2_max_kbps: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExclusionConfig {
     #[serde(default)]
     pub dante_processes: Vec<String>,
@@ -132,9 +161,11 @@ impl Default for AgentConfig {
         Self {
             relay: RelayConfig {
                 endpoint: "127.0.0.1:41000".into(),
+                auth_token: String::new(),
                 probe_interval_ms: 500,
                 probe_timeout_ms: 1200,
             },
+            capture: CaptureConfig::default(),
             steering: SteeringConfig {
                 mode: SteeringMode::PrimarySecondarySplit,
                 primary_wan: Some("lifi".into()),
@@ -290,12 +321,33 @@ pub enum ControlCommand {
     UpdateRelayEndpoint {
         endpoint: String,
     },
+    UpdateRelayAuthToken {
+        auth_token: String,
+    },
+    SetTransparentCapture {
+        enabled: bool,
+    },
     UpdatePolicyThresholds {
         loss_failover_pct: f64,
         rtt_failover_ms: f64,
         missed_probes_down: u32,
         recovery_stability_secs: u64,
         tier2_max_kbps: u64,
+    },
+    /// Live remote control commands forwarded to the running Linux cloud relay (zero-restart Castr hot-load).
+    RelayFetchStatus,
+    RelayUpsertTarget {
+        stream_id: u32,
+        name: String,
+        protocol: String,
+        remote_addr: String,
+    },
+    RelayRemoveTarget {
+        stream_id: u32,
+    },
+    RelayUpdateReorder {
+        max_window: usize,
+        max_jitter_delay_ms: u64,
     },
     RefreshInterfaces,
     RefreshProcesses,
@@ -306,7 +358,10 @@ pub enum ControlCommand {
 #[derive(Debug, Clone)]
 pub struct DetectedInterface {
     pub name: String,
+    pub description: String,
     pub ipv4: String,
+    pub if_index: u32,
+    pub link_up: bool,
     pub is_dante_excluded: bool,
     pub exclusion_reason: String,
 }
@@ -318,6 +373,7 @@ pub struct WanViewModel {
     pub interface_name: String,
     pub local_ip: String,
     pub effective_bind_ip: String,
+    pub if_index: u32,
     pub enabled: bool,
     pub is_configured_primary: bool,
     pub is_configured_secondary: bool,
@@ -344,6 +400,32 @@ pub struct IngestViewModel {
     pub active_wan: String,
     pub tx_packets: u64,
     pub rx_packets: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RemoteRelayViewModel {
+    pub synced: bool,
+    pub uptime_secs: u64,
+    pub config_revision: u64,
+    pub bind_addr: String,
+    pub max_window: usize,
+    pub max_jitter_delay_ms: u64,
+    pub last_message: String,
+    pub targets: Vec<RelayTargetSpec>,
+    pub streams: Vec<RelayStreamTelemetry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CaptureViewModel {
+    pub mode_label: String,
+    pub proxy_addr: String,
+    pub transparent_enabled: bool,
+    pub transparent_active: bool,
+    pub windivert_detected: bool,
+    pub steered_packets: u64,
+    pub bypassed_packets: u64,
+    pub active_proxy_flows: u64,
+    pub status_note: String,
 }
 
 #[derive(Debug, Clone)]
@@ -378,6 +460,7 @@ impl EventLogEntry {
 #[derive(Debug, Clone, Default)]
 pub struct LiveSnapshot {
     pub relay_endpoint: String,
+    pub relay_auth_configured: bool,
     pub relay_connected: bool,
     pub system_status_label: String,
     pub system_status_tone: String,
@@ -403,6 +486,8 @@ pub struct LiveSnapshot {
     pub total_inbound_kbps: f64,
     pub wans: Vec<WanViewModel>,
     pub ingests: Vec<IngestViewModel>,
+    pub remote_relay: RemoteRelayViewModel,
+    pub capture: CaptureViewModel,
     pub detected_nics: Vec<DetectedInterface>,
     pub apps: Vec<AppViewModel>,
     pub running_candidates: Vec<String>,
@@ -459,7 +544,6 @@ impl RuntimeState {
         Ok(self.revision.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
-    /// Returns `true` if a filesystem change occurred within the self-write suppression window.
     pub fn is_recent_self_write(&self) -> bool {
         let last = self.last_self_write_ms.load(Ordering::Relaxed);
         now_epoch_ms().saturating_sub(last) < 1200

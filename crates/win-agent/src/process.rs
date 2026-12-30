@@ -33,6 +33,17 @@ impl RunningProcessSnapshot {
             .and_then(|(_, _, path)| path.as_deref())
     }
 
+    /// Builds a flat `PID -> exe_name` lookup map for the per-process capture engine.
+    pub fn pid_to_exe_map(&self) -> HashMap<u32, String> {
+        let mut map = HashMap::new();
+        for (display, pids, _) in self.by_exe_lower.values() {
+            for &pid in pids {
+                map.insert(pid, display.clone());
+            }
+        }
+        map
+    }
+
     /// Returns deduplicated executable names suitable for the UI process picker,
     /// strictly omitting Dante/Audinate audio services and system kernel pseudo-processes.
     pub fn selectable_candidates(&self, exclusions: &ExclusionConfig) -> Vec<String> {

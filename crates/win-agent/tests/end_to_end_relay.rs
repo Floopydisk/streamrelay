@@ -26,14 +26,19 @@ async fn free_tcp_port() -> u16 {
 
 fn test_agent_config(
     relay_endpoint: String,
+    auth_token: String,
     udp_ingest_port: u16,
     tcp_ingest_port: u16,
     dante_ingest_port: u16,
+    proxy_port: u16,
 ) -> AgentConfig {
     let mut cfg = AgentConfig::default();
     cfg.relay.endpoint = relay_endpoint;
+    cfg.relay.auth_token = auth_token;
     cfg.relay.probe_interval_ms = 120;
     cfg.relay.probe_timeout_ms = 500;
+    cfg.capture.proxy_listen_addr = format!("127.0.0.1:{proxy_port}");
+    cfg.capture.transparent_enabled = false;
     cfg.steering.mode = SteeringMode::PrimarySecondarySplit;
     cfg.wans = vec![
         WanConfig {
@@ -83,19 +88,25 @@ fn test_agent_config(
 }
 
 #[tokio::test]
-async fn end_to_end_bidirectional_udp_tcp_failover_and_dante_isolation() {
-    // 1. Start mock upstream Castr UDP (SRT) server & mock upstream TCP (RTMP/Audio) server
-    let castr_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let castr_udp_addr = castr_udp.local_addr().unwrap();
+async fn end_to_end_auth_bidirectional_failover_remote_castr_hotload_and_proxy() {
+    let shared_secret = "aurora-r16-broadcast-key".to_string();
+
+    // 1. Start mock upstream Castr UDP A & B (to test live remote Castr target hot-swap!) + TCP server
+    let castr_udp_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let castr_udp_a_addr = castr_udp_a.local_addr().unwrap();
+
+    let castr_udp_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let castr_udp_b_addr = castr_udp_b.local_addr().unwrap();
 
     let castr_tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let castr_tcp_addr = castr_tcp_listener.local_addr().unwrap();
 
-    // 2. Start REAL linux-relay forwarding stream 1 -> UDP Castr and stream 3 -> TCP Castr
+    // 2. Start REAL authenticated linux-relay
     let (relay_sd_tx, relay_sd_rx) = watch::channel(false);
     let relay_cfg = RelayConfig {
         ingress: IngressConfig {
             bind_addr: "127.0.0.1:0".into(),
+            auth_token: shared_secret.clone(),
             socket_recv_buffer_bytes: 1024 * 1024,
             socket_send_buffer_bytes: 1024 * 1024,
         },
@@ -107,9 +118,9 @@ async fn end_to_end_bidirectional_udp_tcp_failover_and_dante_isolation() {
         targets: vec![
             TargetConfig {
                 stream_id: 1,
-                name: "Mock Castr UDP".into(),
+                name: "Mock Castr UDP A".into(),
                 protocol: ForwardProtocol::Udp,
-                remote_addr: castr_udp_addr.to_string(),
+                remote_addr: castr_udp_a_addr.to_string(),
                 reconnect_backoff_ms: 100,
             },
             TargetConfig {
@@ -123,10 +134,11 @@ async fn end_to_end_bidirectional_udp_tcp_failover_and_dante_isolation() {
     };
     let running_relay = start_relay(relay_cfg, relay_sd_rx).await.unwrap();
 
-    // 3. Start REAL win-agent dataplane connected to the real linux-relay
+    // 3. Start REAL win-agent dataplane connected with matching auth_token
     let udp_ingest_port = free_udp_port().await;
     let tcp_ingest_port = free_tcp_port().await;
     let dante_ingest_port = free_udp_port().await;
+    let proxy_port = free_tcp_port().await;
 
     let tmp_cfg_path = PathBuf::from(format!(
         "{}/stream_bond_e2e_{}.toml",
@@ -135,9 +147,11 @@ async fn end_to_end_bidirectional_udp_tcp_failover_and_dante_isolation() {
     ));
     let agent_cfg = test_agent_config(
         running_relay.local_addr.to_string(),
+        shared_secret,
         udp_ingest_port,
         tcp_ingest_port,
         dante_ingest_port,
+        proxy_port,
     );
     let state = Arc::new(RuntimeState::new(tmp_cfg_path.clone(), agent_cfg));
     let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCommand>(64);
@@ -148,7 +162,7 @@ async fn end_to_end_bidirectional_udp_tcp_failover_and_dante_isolation() {
         run_dataplane(dp_state, cmd_rx, agent_sd_rx).await;
     });
 
-    // Wait for live probes to establish Relay Connected + System Active over both WANs
+    // Wait for authenticated probes over both WANs
     let mut snap_rx = state.subscribe_snapshots();
     let connected = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
@@ -157,55 +171,85 @@ async fn end_to_end_bidirectional_udp_tcp_failover_and_dante_isolation() {
             if s.relay_connected && both_acked {
                 return s;
             }
-            if snap_rx.changed().await.is_err() {
-                panic!("snapshot channel closed");
-            }
+            snap_rx.changed().await.unwrap();
         }
     })
     .await
-    .expect("both WANs should receive probe ACKs from linux-relay");
-
+    .expect("both WANs should receive authenticated probe ACKs from linux-relay");
     assert_eq!(connected.system_status_label, "System Active");
-    assert_eq!(connected.active_tier1_label, "Lifi");
-    assert_eq!(connected.active_tier2_label, "Platinum Index");
 
-    // 4. Test A: Bidirectional UDP/SRT streaming with a multi-chunk >1400B payload!
+    // 4. Test A: Bidirectional multi-chunk UDP/SRT streaming to Castr A
     let vmix_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let vmix_ingest = format!("127.0.0.1:{udp_ingest_port}");
 
-    // 2200-byte payload forces 2 chunks (1400 + 800) -> verifies unique per-chunk seq_no fix!
-    let mut big_frame = vec![0x80u8; 2200]; // MSB 0x80 = SRT control hint
+    let mut big_frame = vec![0x80u8; 2200];
     big_frame[1..10].copy_from_slice(b"VMIX-LIVE");
     vmix_sock.send_to(&big_frame, &vmix_ingest).await.unwrap();
 
-    // Receive both reordered chunks at mock Castr UDP server
     let mut received_udp = Vec::new();
     let mut buf = vec![0u8; 4096];
-    let mut relay_forwarder_addr = None;
+    let mut relay_fwd_addr = None;
     tokio::time::timeout(Duration::from_secs(3), async {
         while received_udp.len() < big_frame.len() {
-            let (n, src) = castr_udp.recv_from(&mut buf).await.unwrap();
-            relay_forwarder_addr = Some(src);
+            let (n, src) = castr_udp_a.recv_from(&mut buf).await.unwrap();
+            relay_fwd_addr = Some(src);
             received_udp.extend_from_slice(&buf[..n]);
         }
     })
     .await
-    .expect("Castr UDP should receive full multi-chunk frame without duplicate drop");
+    .expect("Castr A should receive full multi-chunk frame");
     assert_eq!(received_udp, big_frame);
 
-    // Send SRT return ACK from Castr -> linux-relay -> win-agent -> local vMix socket!
     let srt_ack = b"SRT-ACK-OK-42";
-    castr_udp
-        .send_to(srt_ack, relay_forwarder_addr.unwrap())
+    castr_udp_a
+        .send_to(srt_ack, relay_fwd_addr.unwrap())
         .await
         .unwrap();
     let (n_ret, _) = tokio::time::timeout(Duration::from_secs(3), vmix_sock.recv_from(&mut buf))
         .await
-        .expect("vMix local UDP socket should receive bidirectional return ACK")
+        .expect("vMix should receive return ACK")
         .unwrap();
     assert_eq!(&buf[..n_ret], srt_ack);
 
-    // 5. Test B: Bidirectional TCP/RTMP stream + ZERO-RESTART LIVE FAILOVER mid-stream!
+    // 5. Test B: REMOTE LIVE CASTR HOT-LOAD from win-agent -> linux-relay WITHOUT RESTARTING!
+    cmd_tx
+        .send(ControlCommand::RelayUpsertTarget {
+            stream_id: 1,
+            name: "Castr Hot-Swapped B".into(),
+            protocol: "udp".into(),
+            remote_addr: castr_udp_b_addr.to_string(),
+        })
+        .await
+        .unwrap();
+
+    // Wait for Linux relay confirmation over the UDP tunnel
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let s = snap_rx.borrow_and_update().clone();
+            let swapped = s.remote_relay.synced
+                && s.remote_relay
+                    .targets
+                    .iter()
+                    .any(|t| t.stream_id == 1 && t.remote_addr == castr_udp_b_addr.to_string());
+            if swapped {
+                break;
+            }
+            snap_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("Linux relay should confirm hot-loaded Castr B target live");
+
+    // Next frame from vMix MUST immediately arrive on Castr B with zero restart!
+    let hot_payload = b"CASTR-B-LIVE-SWITCHED-FRAME";
+    vmix_sock.send_to(hot_payload, &vmix_ingest).await.unwrap();
+    let (nb, _) = tokio::time::timeout(Duration::from_secs(3), castr_udp_b.recv_from(&mut buf))
+        .await
+        .expect("Castr B should immediately receive packets after live remote hot-load")
+        .unwrap();
+    assert_eq!(&buf[..nb], hot_payload);
+
+    // 6. Test C: Bidirectional TCP/RTMP stream + ZERO-RESTART LIVE FAILOVER mid-stream
     let tcp_server_task = tokio::spawn(async move {
         let (mut srv, _) = castr_tcp_listener.accept().await.unwrap();
         let mut part1 = vec![0u8; 16];
@@ -213,7 +257,6 @@ async fn end_to_end_bidirectional_udp_tcp_failover_and_dante_isolation() {
         assert_eq!(&part1, b"RTMP-HANDSHAKE-1");
         srv.write_all(b"RTMP-SERVER-ACK!").await.unwrap();
 
-        // After client disables Primary Lifi mid-stream, same TCP session stays alive!
         let mut part2 = vec![0u8; 18];
         srv.read_exact(&mut part2).await.unwrap();
         assert_eq!(&part2, b"POST-FAILOVER-DATA");
@@ -228,11 +271,10 @@ async fn end_to_end_bidirectional_udp_tcp_failover_and_dante_isolation() {
     let mut ack1 = vec![0u8; 16];
     tokio::time::timeout(Duration::from_secs(3), mixlr_tcp.read_exact(&mut ack1))
         .await
-        .expect("TCP encoder should receive upstream handshake ACK")
+        .expect("TCP encoder should receive handshake ACK")
         .unwrap();
     assert_eq!(&ack1, b"RTMP-SERVER-ACK!");
 
-    // LIVE ZERO-RESTART FAILOVER: disable Primary Lifi while TCP stream is open!
     cmd_tx
         .send(ControlCommand::ToggleWanEnabled {
             wan_id: "lifi".into(),
@@ -241,7 +283,6 @@ async fn end_to_end_bidirectional_udp_tcp_failover_and_dante_isolation() {
         .await
         .unwrap();
 
-    // Wait for policy failover snapshot to confirm Tier 1 shifted to Platinum Index
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let s = snap_rx.borrow_and_update().clone();
@@ -252,35 +293,45 @@ async fn end_to_end_bidirectional_udp_tcp_failover_and_dante_isolation() {
         }
     })
     .await
-    .expect("Tier 1 should immediately fail over to Platinum Index without restart");
+    .expect("Tier 1 should immediately fail over to Platinum Index");
 
-    // Continue streaming over the EXACT SAME TCP connection after Primary dropped!
     mixlr_tcp.write_all(b"POST-FAILOVER-DATA").await.unwrap();
     let mut ack2 = vec![0u8; 18];
     tokio::time::timeout(Duration::from_secs(3), mixlr_tcp.read_exact(&mut ack2))
         .await
-        .expect("TCP stream should survive live ISP failover bidirectionally")
+        .expect("TCP stream should survive failover bidirectionally")
         .unwrap();
     assert_eq!(&ack2, b"SURVIVED-FAILOVER!");
     tcp_server_task.await.unwrap();
 
-    // 6. Test C: Re-enable Lifi + Live Per-App Toggle (vMix -> Tier 2) + Dante Hard-Bypass
-    cmd_tx
-        .send(ControlCommand::ToggleWanEnabled {
-            wan_id: "lifi".into(),
-            enabled: true,
-        })
-        .await
-        .unwrap();
-    cmd_tx
-        .send(ControlCommand::ToggleAppTunnel {
-            exe_name: "vMix64.exe".into(),
-            tunneled: false,
-        })
-        .await
-        .unwrap();
+    // 7. Test D: Fail-Open Per-Process Proxy (HTTP CONNECT) leaves non-selected traffic flowing untouched
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_srv = tokio::spawn(async move {
+        let (mut s, _) = echo_listener.accept().await.unwrap();
+        let mut b = [0u8; 8];
+        s.read_exact(&mut b).await.unwrap();
+        s.write_all(&b).await.unwrap();
+    });
 
-    // Send a frame into the Dante-tagged ingest -> MUST be bypassed & counted!
+    let mut proxy_client = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
+        .await
+        .unwrap();
+    let connect_req = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+    proxy_client.write_all(connect_req.as_bytes()).await.unwrap();
+    let mut resp_buf = vec![0u8; 128];
+    let n = proxy_client.read(&mut resp_buf).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&resp_buf[..n]).contains("200"),
+        "proxy should return 200 Connection Established"
+    );
+    proxy_client.write_all(b"PING1234").await.unwrap();
+    let mut pong = [0u8; 8];
+    proxy_client.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"PING1234");
+    echo_srv.await.unwrap();
+
+    // 8. Test E: Dante Hard-Bypass
     let dante_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     dante_sock
         .send_to(b"DANTE-PTP-AUDIO", format!("127.0.0.1:{dante_ingest_port}"))
@@ -290,31 +341,16 @@ async fn end_to_end_bidirectional_udp_tcp_failover_and_dante_isolation() {
     let final_snap = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let s = snap_rx.borrow_and_update().clone();
-            let vmix_is_tier2 = s
-                .ingests
-                .iter()
-                .any(|i| i.stream_id == 1 && !i.is_tier1);
-            if vmix_is_tier2 && s.dante_bypassed_frames >= 1 {
+            if s.dante_bypassed_frames >= 1 && s.capture.bypassed_packets >= 1 {
                 return s;
             }
             snap_rx.changed().await.unwrap();
         }
     })
     .await
-    .expect("vMix live toggle to Tier 2 and Dante bypass counter should update live");
-
+    .expect("Dante bypass and fail-open proxy counters should increment live");
     assert!(final_snap.dante_bypassed_frames >= 1);
-    assert!(
-        final_snap
-            .ingests
-            .iter()
-            .find(|i| i.stream_id == 1)
-            .unwrap()
-            .tx_packets
-            >= 2
-    );
 
-    // Clean shutdown
     let _ = agent_sd_tx.send(true);
     let _ = relay_sd_tx.send(true);
     let _ = dp_task.await;

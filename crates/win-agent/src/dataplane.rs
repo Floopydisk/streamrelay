@@ -1,12 +1,15 @@
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use proto::{
-    MAX_PAYLOAD_LEN, PacketFlags, PacketHeader, ProbePayload, ReorderBuffer, ReorderConfig,
-    TrafficTier, decode_packet, decode_probe_payload, encode_packet, encode_probe_payload,
+    ADMIN_STREAM_ID, MAX_PAYLOAD_LEN, PacketFlags, PacketHeader, ProbePayload, RelayAdminRequest,
+    RelayAdminResponse, RelayTargetSpec, ReorderBuffer, ReorderConfig, TrafficTier,
+    decode_admin_response, decode_packet_auth, decode_probe_payload, encode_admin_request,
+    encode_packet_auth, encode_probe_payload,
 };
 use steering::{
     LinkHealthState, PrioritySteeringQueue, QueueConfig, QueuedPacket, SteeringPolicy, WanRole,
@@ -17,6 +20,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::capture::{CaptureEngineHandle, CaptureRoutingState, spawn_capture_engines};
 use crate::iface::{WanSocketPool, enumerate_interfaces};
 use crate::process::{
     RunningProcessSnapshot, TrafficClass, classify_process, is_dante_process,
@@ -24,7 +28,8 @@ use crate::process::{
 };
 use crate::state::{
     AgentConfig, AppRuleConfig, AppViewModel, ControlCommand, DetectedInterface, EventLogEntry,
-    IngestConfig, IngestViewModel, LiveSnapshot, RuntimeState, WanConfig, WanViewModel,
+    IngestConfig, IngestViewModel, LiveSnapshot, RemoteRelayViewModel, RuntimeState, WanConfig,
+    WanViewModel,
 };
 
 struct IngestFrame {
@@ -47,6 +52,9 @@ enum WanRxEvent {
         seq_no: u64,
         payload: Bytes,
         received_at: Instant,
+    },
+    AdminResponse {
+        response: RelayAdminResponse,
     },
 }
 
@@ -103,11 +111,9 @@ pub fn detect_keyframe_or_control(protocol: &str, payload: &[u8]) -> bool {
         return false;
     }
     if protocol.eq_ignore_ascii_case("udp") {
-        // SRT control packet has bit 31 = 1 (MSB of first byte set): handshake, ACK, NAK, keepalive.
         if (payload[0] & 0x80) != 0 && payload[0] != 0x47 {
             return true;
         }
-        // MPEG-TS packet sync byte 0x47: check adaptation field Random Access Indicator (bit 6 of byte 5).
         if payload.len() >= 6 && payload[0] == 0x47 {
             let adaptation_field_ctrl = (payload[3] >> 4) & 0x03;
             if (adaptation_field_ctrl == 2 || adaptation_field_ctrl == 3)
@@ -118,7 +124,6 @@ pub fn detect_keyframe_or_control(protocol: &str, payload: &[u8]) -> bool {
             }
         }
     }
-    // Annex-B H.264 IDR (NAL 5), SPS (7), PPS (8) start code scan on first 64 bytes
     let scan_len = payload.len().min(64);
     if scan_len >= 5 {
         for i in 0..(scan_len - 4) {
@@ -135,13 +140,27 @@ pub fn detect_keyframe_or_control(protocol: &str, payload: &[u8]) -> bool {
 
 /// Core async Windows dataplane orchestrating zero-restart WAN & ingest reconciliation,
 /// continuous end-to-end relay probing, priority steering, bidirectional forwarding,
-/// and live UI telemetry snapshots.
+/// fail-open per-process capture, remote Linux relay Castr hot-reload, and live UI snapshots.
 pub async fn run_dataplane(
     state: Arc<RuntimeState>,
     mut cmd_rx: mpsc::Receiver<ControlCommand>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let initial_cfg = state.current_config();
+    let shared_auth_key: Arc<ArcSwap<Vec<u8>>> =
+        Arc::new(ArcSwap::from_pointee(initial_cfg.relay.auth_token.as_bytes().to_vec()));
+
+    let capture_handle = CaptureEngineHandle::new(
+        initial_cfg.capture.proxy_listen_addr.clone(),
+        initial_cfg.capture.transparent_enabled,
+        &initial_cfg.capture.windivert_dll_path,
+    );
+    spawn_capture_engines(
+        Arc::clone(&capture_handle),
+        initial_cfg.capture.windivert_dll_path.clone(),
+        shutdown.clone(),
+    );
+
     let mut policy = SteeringPolicy::new(initial_cfg.to_policy_config());
     let mut queue = PrioritySteeringQueue::new(QueueConfig {
         tier2_max_kbps: initial_cfg.steering.tier2_max_kbps,
@@ -155,7 +174,10 @@ pub async fn run_dataplane(
     let mut wan_inbound_rates: HashMap<String, WanInboundRate> = HashMap::new();
     let mut pending_probes: HashMap<(String, u64), Instant> = HashMap::new();
     let mut seq_counters: HashMap<u32, u64> = HashMap::new();
+    let mut reset_epochs: HashMap<u32, u64> = HashMap::new();
+    let mut remote_relay = RemoteRelayViewModel::default();
     let mut probe_seq: u64 = 1;
+    let mut admin_req_seq: u64 = 1;
     let mut dante_bypassed_frames: u64 = 0;
 
     let (wan_rx_tx, mut wan_rx_rx) = mpsc::channel::<WanRxEvent>(4096);
@@ -185,18 +207,30 @@ pub async fn run_dataplane(
         &mut wan_pool,
         &mut wan_rx_tasks,
         &wan_rx_tx,
+        &shared_auth_key,
+        &mut pending_probes,
     );
     reconcile_ingest_listeners(&initial_cfg.ingests, &mut ingest_pool, &ingest_tx);
 
-    // Cached resolved relay SocketAddr (refreshed every 30s or immediately on endpoint change)
     let mut cached_relay_addr: Option<(String, SocketAddr, Instant)> = None;
-    let _ = get_or_resolve_relay_addr(&initial_cfg.relay.endpoint, &mut cached_relay_addr).await;
+    let resolved_initial =
+        get_or_resolve_relay_addr(&initial_cfg.relay.endpoint, &mut cached_relay_addr).await;
+
+    sync_capture_routing(
+        &initial_cfg,
+        &policy,
+        &wan_pool,
+        &running_procs,
+        resolved_initial,
+        &capture_handle,
+    );
 
     let mut current_probe_interval_ms = initial_cfg.relay.probe_interval_ms.max(100);
     let mut probe_tick = tokio::time::interval(Duration::from_millis(current_probe_interval_ms));
     let mut return_flush_tick = tokio::time::interval(Duration::from_millis(15));
     let mut ui_tick = tokio::time::interval(Duration::from_millis(250));
     let mut proc_tick = tokio::time::interval(Duration::from_secs(3));
+    let mut relay_sync_tick = tokio::time::interval(Duration::from_secs(5));
 
     publish_ui_snapshot(
         &state,
@@ -204,6 +238,8 @@ pub async fn run_dataplane(
         &wan_pool,
         &mut wan_inbound_rates,
         &stream_stats,
+        &remote_relay,
+        &capture_handle,
         dante_bypassed_frames,
         &detected_nics,
         &running_procs,
@@ -220,23 +256,83 @@ pub async fn run_dataplane(
             }
             Some(cmd) = cmd_rx.recv() => {
                 let endpoint_before = state.current_config().relay.endpoint.clone();
-                handle_control_command(
-                    cmd,
-                    &state,
-                    &mut policy,
-                    &mut queue,
-                    &mut wan_pool,
-                    &mut wan_rx_tasks,
-                    &wan_rx_tx,
-                    &mut ingest_pool,
-                    &ingest_tx,
-                    &mut detected_nics,
-                    &mut running_procs,
-                    &mut events,
-                );
+                let auth_before = state.current_config().relay.auth_token.clone();
+
+                // Intercept remote Linux relay admin RPC commands and dispatch over UDP tunnel
+                let pending_admin_req: Option<RelayAdminRequest> = match &cmd {
+                    ControlCommand::RelayFetchStatus => {
+                        admin_req_seq = admin_req_seq.wrapping_add(1);
+                        Some(RelayAdminRequest::GetStatus { req_id: admin_req_seq })
+                    }
+                    ControlCommand::RelayUpsertTarget { stream_id, name, protocol, remote_addr } => {
+                        admin_req_seq = admin_req_seq.wrapping_add(1);
+                        Some(RelayAdminRequest::UpsertTarget {
+                            req_id: admin_req_seq,
+                            target: RelayTargetSpec {
+                                stream_id: *stream_id,
+                                name: name.clone(),
+                                protocol: protocol.clone(),
+                                remote_addr: remote_addr.clone(),
+                                reconnect_backoff_ms: 500,
+                            },
+                        })
+                    }
+                    ControlCommand::RelayRemoveTarget { stream_id } => {
+                        admin_req_seq = admin_req_seq.wrapping_add(1);
+                        Some(RelayAdminRequest::RemoveTarget {
+                            req_id: admin_req_seq,
+                            stream_id: *stream_id,
+                        })
+                    }
+                    ControlCommand::RelayUpdateReorder { max_window, max_jitter_delay_ms } => {
+                        admin_req_seq = admin_req_seq.wrapping_add(1);
+                        Some(RelayAdminRequest::UpdateReorder {
+                            req_id: admin_req_seq,
+                            max_window: *max_window,
+                            max_jitter_delay_ms: *max_jitter_delay_ms,
+                        })
+                    }
+                    _ => None,
+                };
+
+                if let Some(req) = pending_admin_req {
+                    let cfg = state.current_config();
+                    if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                        send_admin_request(
+                            &req,
+                            &policy,
+                            &wan_pool,
+                            relay_addr,
+                            cfg.relay.auth_token.as_bytes(),
+                        ).await;
+                    } else {
+                        push_event(&mut events, "warn", "Cannot reach cloud relay endpoint for remote config update");
+                    }
+                } else {
+                    handle_control_command(
+                        cmd,
+                        &state,
+                        &mut policy,
+                        &mut queue,
+                        &mut wan_pool,
+                        &mut wan_rx_tasks,
+                        &wan_rx_tx,
+                        &shared_auth_key,
+                        &mut pending_probes,
+                        &mut ingest_pool,
+                        &ingest_tx,
+                        &capture_handle,
+                        &mut detected_nics,
+                        &mut running_procs,
+                        &mut events,
+                    );
+                }
+
                 let cfg_after = state.current_config();
-                if cfg_after.relay.endpoint != endpoint_before {
+                if cfg_after.relay.endpoint != endpoint_before || cfg_after.relay.auth_token != auth_before {
                     cached_relay_addr = None;
+                    pending_probes.clear();
+                    shared_auth_key.store(Arc::new(cfg_after.relay.auth_token.as_bytes().to_vec()));
                     let _ = get_or_resolve_relay_addr(&cfg_after.relay.endpoint, &mut cached_relay_addr).await;
                 }
                 let next_interval = cfg_after.relay.probe_interval_ms.max(100);
@@ -244,6 +340,16 @@ pub async fn run_dataplane(
                     current_probe_interval_ms = next_interval;
                     probe_tick = tokio::time::interval(Duration::from_millis(current_probe_interval_ms));
                 }
+
+                let cur_relay_addr = cached_relay_addr.as_ref().map(|(_, a, _)| *a);
+                sync_capture_routing(
+                    &cfg_after,
+                    &policy,
+                    &wan_pool,
+                    &running_procs,
+                    cur_relay_addr,
+                    &capture_handle,
+                );
                 drain_policy_events(&mut policy, &mut events);
                 publish_ui_snapshot(
                     &state,
@@ -251,6 +357,8 @@ pub async fn run_dataplane(
                     &wan_pool,
                     &mut wan_inbound_rates,
                     &stream_stats,
+                    &remote_relay,
+                    &capture_handle,
                     dante_bypassed_frames,
                     &detected_nics,
                     &running_procs,
@@ -276,6 +384,7 @@ pub async fn run_dataplane(
                             ReorderBuffer::new(ReorderConfig {
                                 max_window: 1024,
                                 max_jitter_delay: Duration::from_millis(45),
+                                ..ReorderConfig::default()
                             })
                         });
                         let ready = rb.push(seq_no, payload, received_at);
@@ -289,6 +398,54 @@ pub async fn run_dataplane(
                             }
                         }
                     }
+                    WanRxEvent::AdminResponse { response } => {
+                        let RelayAdminResponse::Status {
+                            ok,
+                            message,
+                            uptime_secs,
+                            config_revision,
+                            bind_addr,
+                            max_window,
+                            max_jitter_delay_ms,
+                            targets,
+                            streams,
+                            ..
+                        } = response;
+                        let changed = remote_relay.config_revision != config_revision
+                            || (!message.is_empty() && message != "OK");
+                        remote_relay = RemoteRelayViewModel {
+                            synced: true,
+                            uptime_secs,
+                            config_revision,
+                            bind_addr,
+                            max_window,
+                            max_jitter_delay_ms,
+                            last_message: message.clone(),
+                            targets,
+                            streams,
+                        };
+                        if changed && message != "OK" {
+                            push_event(
+                                &mut events,
+                                if ok { "ok" } else { "warn" },
+                                format!("Cloud Relay: {message}"),
+                            );
+                        }
+                        publish_ui_snapshot(
+                            &state,
+                            &mut policy,
+                            &wan_pool,
+                            &mut wan_inbound_rates,
+                            &stream_stats,
+                            &remote_relay,
+                            &capture_handle,
+                            dante_bypassed_frames,
+                            &detected_nics,
+                            &running_procs,
+                            &events,
+                            Instant::now(),
+                        );
+                    }
                 }
             }
             Some(frame) = ingest_rx.recv() => {
@@ -301,13 +458,18 @@ pub async fn run_dataplane(
                 }
                 let is_tier1 = class == TrafficClass::Tier1Broadcast;
                 if frame.is_stream_reset {
+                    let epoch_slot = reset_epochs.entry(frame.stream_id).or_insert(0);
+                    *epoch_slot = epoch_slot.wrapping_add(1).max(1);
+                    let epoch = *epoch_slot;
                     if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
                         send_stream_reset(
                             frame.stream_id,
+                            epoch,
                             is_tier1,
                             &policy,
                             &wan_pool,
                             relay_addr,
+                            cfg.relay.auth_token.as_bytes(),
                         ).await;
                     }
                     seq_counters.insert(frame.stream_id, 1);
@@ -367,8 +529,11 @@ pub async fn run_dataplane(
                 }
                 drain_policy_events(&mut policy, &mut events);
 
-                // Send fresh probe over every active WAN socket
+                // Send fresh authenticated probe over every active WAN socket.
+                // IMPORTANT: If send_to returns Err (e.g. unplugged Ethernet cable / WSAENETUNREACH),
+                // record an immediate probe timeout so failover fires without stalling!
                 if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                    let auth = cfg.relay.auth_token.as_bytes();
                     for (wan_id, wire_wan_id, sock) in wan_pool.active_sockets() {
                         let pid = probe_seq;
                         probe_seq = probe_seq.wrapping_add(1);
@@ -387,21 +552,73 @@ pub async fn run_dataplane(
                             now_unix_us(),
                             payload.len() as u16,
                         );
-                        if let Ok(wire) = encode_packet(&hdr, &payload) {
+                        if let Ok(wire) = encode_packet_auth(&hdr, &payload, auth) {
                             if let Some(tracker) = policy.tracker_mut(&wan_id) {
                                 tracker.record_probe_sent();
                             }
-                            if sock.send_to(&wire, relay_addr).await.is_ok() {
-                                pending_probes.insert((wan_id, pid), now);
+                            match sock.send_to(&wire, relay_addr).await {
+                                Ok(_) => {
+                                    pending_probes.insert((wan_id, pid), now);
+                                }
+                                Err(err) => {
+                                    debug!(wan = %wan_id, "probe send_to failed ({err}); counting as immediate probe loss");
+                                    policy.record_probe_timeout(&wan_id, now);
+                                }
                             }
                         }
                     }
+                    drain_policy_events(&mut policy, &mut events);
+                }
+            }
+            _ = relay_sync_tick.tick() => {
+                // Periodically refresh remote Linux relay targets & stream telemetry live
+                let cfg = state.current_config();
+                if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                    admin_req_seq = admin_req_seq.wrapping_add(1);
+                    let req = RelayAdminRequest::GetStatus { req_id: admin_req_seq };
+                    send_admin_request(
+                        &req,
+                        &policy,
+                        &wan_pool,
+                        relay_addr,
+                        cfg.relay.auth_token.as_bytes(),
+                    ).await;
                 }
             }
             _ = proc_tick.tick() => {
                 let cfg = state.current_config();
                 running_procs = scan_running_processes();
                 detected_nics = enumerate_interfaces(&cfg.exclusions);
+                // Auto-reconcile WAN sockets on NIC hot-plug or DHCP IP renewal!
+                let (added, removed) = reconcile_sockets_and_listeners(
+                    &cfg.wans,
+                    &detected_nics,
+                    &cfg.exclusions,
+                    &mut wan_pool,
+                    &mut wan_rx_tasks,
+                    &wan_rx_tx,
+                    &shared_auth_key,
+                    &mut pending_probes,
+                );
+                if !added.is_empty() || !removed.is_empty() {
+                    push_event(
+                        &mut events,
+                        "info",
+                        format!(
+                            "Auto-reconciled NIC/DHCP change live (rebound: {:?}, pruned: {:?})",
+                            added, removed
+                        ),
+                    );
+                }
+                let cur_relay_addr = cached_relay_addr.as_ref().map(|(_, a, _)| *a);
+                sync_capture_routing(
+                    &cfg,
+                    &policy,
+                    &wan_pool,
+                    &running_procs,
+                    cur_relay_addr,
+                    &capture_handle,
+                );
             }
             _ = ui_tick.tick() => {
                 let cfg = state.current_config();
@@ -416,12 +633,23 @@ pub async fn run_dataplane(
                         &mut stream_stats,
                     ).await;
                 }
+                let cur_relay_addr = cached_relay_addr.as_ref().map(|(_, a, _)| *a);
+                sync_capture_routing(
+                    &cfg,
+                    &policy,
+                    &wan_pool,
+                    &running_procs,
+                    cur_relay_addr,
+                    &capture_handle,
+                );
                 publish_ui_snapshot(
                     &state,
                     &mut policy,
                     &wan_pool,
                     &mut wan_inbound_rates,
                     &stream_stats,
+                    &remote_relay,
+                    &capture_handle,
                     dante_bypassed_frames,
                     &detected_nics,
                     &running_procs,
@@ -442,6 +670,41 @@ pub async fn run_dataplane(
     info!("dataplane stopped cleanly");
 }
 
+fn sync_capture_routing(
+    cfg: &AgentConfig,
+    policy: &SteeringPolicy,
+    wan_pool: &WanSocketPool,
+    running_procs: &RunningProcessSnapshot,
+    relay_addr: Option<SocketAddr>,
+    capture_handle: &CaptureEngineHandle,
+) {
+    let resolve_wan_if = |wan_id: Option<&str>| -> (u32, Option<Ipv4Addr>) {
+        let Some(id) = wan_id else {
+            return (0, None);
+        };
+        if let Some(bound) = wan_pool.get(id) {
+            let ip = bound.effective_bind_ip.parse::<Ipv4Addr>().ok();
+            (bound.if_index, ip)
+        } else {
+            (0, None)
+        }
+    };
+
+    let (primary_if_index, primary_local_ip) = resolve_wan_if(policy.active_tier1_wan());
+    let (secondary_if_index, secondary_local_ip) = resolve_wan_if(policy.active_tier2_wan());
+
+    capture_handle.update_routing(CaptureRoutingState {
+        primary_if_index,
+        primary_local_ip,
+        secondary_if_index,
+        secondary_local_ip,
+        relay_port: relay_addr.map(|a| a.port()).unwrap_or(41000),
+        rules: cfg.apps.clone(),
+        exclusions: cfg.exclusions.clone(),
+        pid_to_exe: running_procs.pid_to_exe_map(),
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_control_command(
     cmd: ControlCommand,
@@ -451,8 +714,11 @@ fn handle_control_command(
     wan_pool: &mut WanSocketPool,
     wan_rx_tasks: &mut HashMap<String, JoinHandle<()>>,
     wan_rx_tx: &mpsc::Sender<WanRxEvent>,
+    shared_auth_key: &Arc<ArcSwap<Vec<u8>>>,
+    pending_probes: &mut HashMap<(String, u64), Instant>,
     ingest_pool: &mut HashMap<u32, ManagedIngest>,
     ingest_tx: &mpsc::Sender<IngestFrame>,
+    capture_handle: &CaptureEngineHandle,
     detected_nics: &mut Vec<DetectedInterface>,
     running_procs: &mut RunningProcessSnapshot,
     events: &mut VecDeque<EventLogEntry>,
@@ -488,7 +754,7 @@ fn handle_control_command(
                         if tunneled {
                             "Tier 1 Tunneled (Primary ISP)"
                         } else {
-                            "Tier 2 Bypass (Secondary ISP)"
+                            "Bypassed (Untouched Native Path)"
                         }
                     ),
                 );
@@ -539,7 +805,7 @@ fn handle_control_command(
             push_event(
                 events,
                 "ok",
-                format!("Added live app rule for '{trimmed}' (tunneled={tunneled})"),
+                format!("Added live per-process rule for '{trimmed}' (tunneled={tunneled})"),
             );
         }
         ControlCommand::RemoveAppRule { exe_name } => {
@@ -616,6 +882,7 @@ fn handle_control_command(
                 }
                 policy.remove_wan(&wan_id, now);
                 policy.update_config(cfg.to_policy_config(), now);
+                pending_probes.retain(|(id, _), _| id != &wan_id);
                 persist = true;
             }
         }
@@ -644,6 +911,9 @@ fn handle_control_command(
             if let Some(w) = cfg.wans.iter_mut().find(|w| w.id == wan_id) {
                 w.enabled = enabled;
                 policy.upsert_wan(&wan_id, enabled, now);
+                if !enabled {
+                    pending_probes.retain(|(id, _), _| id != &wan_id);
+                }
                 persist = true;
                 push_event(
                     events,
@@ -695,6 +965,34 @@ fn handle_control_command(
                 );
             }
         }
+        ControlCommand::UpdateRelayAuthToken { auth_token } => {
+            cfg.relay.auth_token = auth_token.trim().to_string();
+            shared_auth_key.store(Arc::new(cfg.relay.auth_token.as_bytes().to_vec()));
+            persist = true;
+            push_event(
+                events,
+                "ok",
+                if cfg.relay.auth_token.is_empty() {
+                    "Cleared relay pre-shared auth token live"
+                } else {
+                    "Updated relay pre-shared auth token live"
+                },
+            );
+        }
+        ControlCommand::SetTransparentCapture { enabled } => {
+            cfg.capture.transparent_enabled = enabled;
+            capture_handle.set_transparent_desired(enabled);
+            persist = true;
+            push_event(
+                events,
+                if enabled { "ok" } else { "info" },
+                if enabled {
+                    "Enabled fail-open WinDivert transparent per-process capture live"
+                } else {
+                    "Disabled transparent capture live (fail-open proxy & direct ingests active)"
+                },
+            );
+        }
         ControlCommand::UpdatePolicyThresholds {
             loss_failover_pct,
             rtt_failover_ms,
@@ -734,6 +1032,8 @@ fn handle_control_command(
                 wan_pool,
                 wan_rx_tasks,
                 wan_rx_tx,
+                shared_auth_key,
+                pending_probes,
             );
             push_event(
                 events,
@@ -764,6 +1064,8 @@ fn handle_control_command(
                 tier2_max_kbps: disk_cfg.steering.tier2_max_kbps,
                 ..QueueConfig::default()
             });
+            capture_handle.set_transparent_desired(disk_cfg.capture.transparent_enabled);
+            shared_auth_key.store(Arc::new(disk_cfg.relay.auth_token.as_bytes().to_vec()));
             cfg = disk_cfg;
             if let Err(err) = state.swap_config(cfg.clone(), false) {
                 warn!("failed to swap config from disk: {err:#}");
@@ -775,6 +1077,8 @@ fn handle_control_command(
                 wan_pool,
                 wan_rx_tasks,
                 wan_rx_tx,
+                shared_auth_key,
+                pending_probes,
             );
             reconcile_ingest_listeners(&cfg.ingests, ingest_pool, ingest_tx);
             push_event(
@@ -787,6 +1091,10 @@ fn handle_control_command(
             );
             return;
         }
+        ControlCommand::RelayFetchStatus
+        | ControlCommand::RelayUpsertTarget { .. }
+        | ControlCommand::RelayRemoveTarget { .. }
+        | ControlCommand::RelayUpdateReorder { .. } => {}
     }
 
     if persist {
@@ -801,11 +1109,14 @@ fn handle_control_command(
             wan_pool,
             wan_rx_tasks,
             wan_rx_tx,
+            shared_auth_key,
+            pending_probes,
         );
         reconcile_ingest_listeners(&cfg.ingests, ingest_pool, ingest_tx);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconcile_sockets_and_listeners(
     wans: &[WanConfig],
     detected_nics: &[DetectedInterface],
@@ -813,23 +1124,28 @@ fn reconcile_sockets_and_listeners(
     wan_pool: &mut WanSocketPool,
     wan_rx_tasks: &mut HashMap<String, JoinHandle<()>>,
     wan_rx_tx: &mpsc::Sender<WanRxEvent>,
-) {
+    shared_auth_key: &Arc<ArcSwap<Vec<u8>>>,
+    pending_probes: &mut HashMap<(String, u64), Instant>,
+) -> (Vec<String>, Vec<String>) {
     let (added, removed) = wan_pool.reconcile(wans, detected_nics, exclusions);
-    for id in removed {
-        if let Some(handle) = wan_rx_tasks.remove(&id) {
+    for id in &removed {
+        pending_probes.retain(|(wid, _), _| wid != id);
+        if let Some(handle) = wan_rx_tasks.remove(id) {
             handle.abort();
         }
     }
-    for id in added {
-        if let Some(bound) = wan_pool.get(&id) {
+    for id in &added {
+        if let Some(bound) = wan_pool.get(id) {
             let sock = Arc::clone(&bound.socket);
             let tx = wan_rx_tx.clone();
+            let auth = Arc::clone(shared_auth_key);
             let wan_key = id.clone();
             let handle = tokio::spawn(async move {
-                let mut buf = vec![0u8; 2048];
+                let mut buf = vec![0u8; 9000];
                 while let Ok((len, _)) = sock.recv_from(&mut buf).await {
                     let rx_at = Instant::now();
-                    if let Ok(pkt) = decode_packet(&buf[..len]) {
+                    let key_guard = auth.load();
+                    if let Ok(pkt) = decode_packet_auth(&buf[..len], &key_guard) {
                         if pkt.header.flags.contains(PacketFlags::PROBE_ACK) {
                             if let Ok(probe) = decode_probe_payload(&pkt.payload) {
                                 let _ = tx.try_send(WanRxEvent::ProbeAck {
@@ -837,6 +1153,12 @@ fn reconcile_sockets_and_listeners(
                                     probe_id: probe.probe_id,
                                     received_at: rx_at,
                                 });
+                            }
+                        } else if pkt.header.stream_id == ADMIN_STREAM_ID
+                            && pkt.header.flags.contains(PacketFlags::CONTROL)
+                        {
+                            if let Ok(resp) = decode_admin_response(&pkt.payload) {
+                                let _ = tx.try_send(WanRxEvent::AdminResponse { response: resp });
                             }
                         } else if pkt.header.flags.contains(PacketFlags::DATA)
                             && pkt.header.flags.contains(PacketFlags::RETURN_PATH)
@@ -852,13 +1174,50 @@ fn reconcile_sockets_and_listeners(
                     }
                 }
             });
-            wan_rx_tasks.insert(id, handle);
+            wan_rx_tasks.insert(id.clone(), handle);
+        }
+    }
+    (added, removed)
+}
+
+async fn send_admin_request(
+    req: &RelayAdminRequest,
+    policy: &SteeringPolicy,
+    wan_pool: &WanSocketPool,
+    relay_addr: SocketAddr,
+    auth_key: &[u8],
+) {
+    let Ok(payload) = encode_admin_request(req) else {
+        return;
+    };
+    let mut target_wans = policy.select_paths(true, true).target_wans;
+    if target_wans.is_empty() {
+        target_wans = wan_pool
+            .active_sockets()
+            .into_iter()
+            .take(1)
+            .map(|(id, _, _)| id)
+            .collect();
+    }
+    for wan_id in target_wans {
+        if let Some(bound) = wan_pool.get(&wan_id) {
+            let hdr = PacketHeader::new(
+                PacketFlags::new(PacketFlags::CONTROL),
+                TrafficTier::Tier1Broadcast,
+                ADMIN_STREAM_ID,
+                bound.wire_wan_id,
+                0,
+                now_unix_us(),
+                payload.len() as u16,
+            );
+            if let Ok(wire) = encode_packet_auth(&hdr, &payload, auth_key) {
+                let _ = bound.socket.send_to(&wire, relay_addr).await;
+                break;
+            }
         }
     }
 }
 
-/// Zero-restart reconciliation of local UDP & TCP broadcast stream ingests.
-/// Unchanged ingests remain running untouched; added/changed/removed ingests update in place.
 fn reconcile_ingest_listeners(
     ingests: &[IngestConfig],
     pool: &mut HashMap<u32, ManagedIngest>,
@@ -994,7 +1353,6 @@ async fn run_tcp_ingest(
                     if let Some(old_rd) = active_reader.take() {
                         old_rd.abort();
                     }
-                    // Notify relay of fresh TCP stream session
                     let _ = tx.send(IngestFrame {
                         stream_id: ingest.stream_id,
                         app_exe: ingest.app_exe.clone(),
@@ -1045,10 +1403,12 @@ async fn run_tcp_ingest(
 
 async fn send_stream_reset(
     stream_id: u32,
+    epoch: u64,
     is_tier1: bool,
     policy: &SteeringPolicy,
     wan_pool: &WanSocketPool,
     relay_addr: SocketAddr,
+    auth_key: &[u8],
 ) {
     let decision = policy.select_paths(is_tier1, true);
     let tier = if is_tier1 {
@@ -1063,11 +1423,11 @@ async fn send_stream_reset(
                 tier,
                 stream_id,
                 bound.wire_wan_id,
-                0,
+                epoch,
                 now_unix_us(),
                 0,
             );
-            if let Ok(wire) = encode_packet(&hdr, &[]) {
+            if let Ok(wire) = encode_packet_auth(&hdr, &[], auth_key) {
                 let _ = bound.socket.send_to(&wire, relay_addr).await;
             }
         }
@@ -1083,6 +1443,7 @@ async fn drain_tx_queue(
     seq_counters: &mut HashMap<u32, u64>,
     stream_stats: &mut HashMap<u32, StreamRuntimeStats>,
 ) {
+    let auth_key = cfg.relay.auth_token.as_bytes();
     let mut processed = 0usize;
     while processed < 128 {
         let now = Instant::now();
@@ -1113,7 +1474,6 @@ async fn drain_tx_queue(
                 .unwrap_or_else(|| primary_id.clone());
         }
 
-        // Allocate a unique monotonic seq_no PER CHUNK before replicating across target WANs.
         let seq_entry = seq_counters.entry(pkt.stream_id).or_insert(1);
         for chunk in pkt.payload.chunks(MAX_PAYLOAD_LEN) {
             let seq_no = *seq_entry;
@@ -1140,7 +1500,7 @@ async fn drain_tx_queue(
                     now_unix_us(),
                     chunk.len() as u16,
                 );
-                if let Ok(wire) = encode_packet(&hdr, chunk) {
+                if let Ok(wire) = encode_packet_auth(&hdr, chunk, auth_key) {
                     if bound.socket.send_to(&wire, relay_addr).await.is_ok() {
                         policy.record_tx_bytes(wan_id, wire.len(), now);
                     }
@@ -1157,6 +1517,8 @@ fn publish_ui_snapshot(
     wan_pool: &WanSocketPool,
     wan_inbound_rates: &mut HashMap<String, WanInboundRate>,
     stream_stats: &HashMap<u32, StreamRuntimeStats>,
+    remote_relay: &RemoteRelayViewModel,
+    capture_handle: &CaptureEngineHandle,
     dante_bypassed_frames: u64,
     detected_nics: &[DetectedInterface],
     running_procs: &RunningProcessSnapshot,
@@ -1214,10 +1576,10 @@ fn publish_ui_snapshot(
             total_outbound_kbps += tel.outbound_kbps;
             total_inbound_kbps += inbound_kbps;
 
-            let effective_bind_ip = wan_pool
+            let (effective_bind_ip, if_index) = wan_pool
                 .get(&w.id)
-                .map(|b| b.effective_bind_ip.clone())
-                .unwrap_or_else(|| w.local_ip.clone());
+                .map(|b| (b.effective_bind_ip.clone(), b.if_index))
+                .unwrap_or_else(|| (w.local_ip.clone(), 0));
 
             WanViewModel {
                 id: w.id.clone(),
@@ -1225,6 +1587,7 @@ fn publish_ui_snapshot(
                 interface_name: w.interface_name.clone(),
                 local_ip: w.local_ip.clone(),
                 effective_bind_ip,
+                if_index,
                 enabled: w.enabled,
                 is_configured_primary: cfg.steering.primary_wan.as_deref() == Some(w.id.as_str()),
                 is_configured_secondary: cfg.steering.secondary_wan.as_deref()
@@ -1324,6 +1687,7 @@ fn publish_ui_snapshot(
 
     state.publish_snapshot(LiveSnapshot {
         relay_endpoint: cfg.relay.endpoint.clone(),
+        relay_auth_configured: !cfg.relay.auth_token.is_empty(),
         relay_connected: any_relay_ack,
         system_status_label,
         system_status_tone,
@@ -1349,6 +1713,8 @@ fn publish_ui_snapshot(
         total_inbound_kbps,
         wans,
         ingests,
+        remote_relay: remote_relay.clone(),
+        capture: capture_handle.snapshot(),
         detected_nics: detected_nics.to_vec(),
         apps,
         running_candidates: running_procs.selectable_candidates(&cfg.exclusions),
@@ -1379,7 +1745,9 @@ async fn get_or_resolve_relay_addr(
 ) -> Option<SocketAddr> {
     let now = Instant::now();
     if let Some((cached_ep, addr, resolved_at)) = cache.as_ref() {
-        if cached_ep == endpoint && now.saturating_duration_since(*resolved_at) < Duration::from_secs(30) {
+        if cached_ep == endpoint
+            && now.saturating_duration_since(*resolved_at) < Duration::from_secs(30)
+        {
             return Some(*addr);
         }
     }

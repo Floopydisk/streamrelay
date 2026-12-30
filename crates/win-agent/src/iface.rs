@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tracing::{info, warn};
 
 use crate::state::{DetectedInterface, ExclusionConfig, WanConfig};
@@ -61,8 +61,123 @@ pub fn is_destination_excluded(ip: IpAddr, port: u16, exclusions: &ExclusionConf
     }
 }
 
-/// Enumerates active IPv4 network adapters on the workstation and flags Dante / local audio NICs.
+/// Enumerates active IPv4 network adapters on the workstation with true friendly names,
+/// `IfIndex` (for Winsock `IP_UNICAST_IF` physical NIC pinning), link status, and Dante flagging.
+#[cfg(windows)]
 pub fn enumerate_interfaces(exclusions: &ExclusionConfig) -> Vec<DetectedInterface> {
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf = vec![0u8; buf_len as usize];
+
+    let rc = unsafe {
+        GetAdaptersAddresses(
+            AF_INET as u32,
+            flags,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut buf_len,
+        )
+    };
+    let rc = if rc == ERROR_BUFFER_OVERFLOW {
+        buf.resize(buf_len as usize, 0);
+        unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut buf_len,
+            )
+        }
+    } else {
+        rc
+    };
+
+    if rc != 0 {
+        return enumerate_interfaces_fallback(exclusions);
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+
+    while !ptr.is_null() {
+        let adapter = unsafe { &*ptr };
+        let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+        let friendly = unsafe { read_pwstr(adapter.FriendlyName) };
+        let desc = unsafe { read_pwstr(adapter.Description) };
+        // IfOperStatusUp == 1 in Windows MIB_IF_OPER_STATUS
+        let link_up = adapter.OperStatus == 1;
+
+        let mut ua = adapter.FirstUnicastAddress;
+        while !ua.is_null() {
+            let unicast = unsafe { &*ua };
+            let sa = unicast.Address.lpSockaddr;
+            if !sa.is_null() {
+                let family = unsafe { (*sa).sa_family };
+                if family == AF_INET {
+                    let sin = unsafe { &*(sa as *const SOCKADDR_IN) };
+                    let bytes = unsafe { sin.sin_addr.S_un.S_addr.to_ne_bytes() };
+                    let v4 = Ipv4Addr::from(bytes);
+                    if !v4.is_loopback() {
+                        let key = format!("{friendly}@{v4}");
+                        if seen.insert(key) {
+                            let (is_dante_excluded, reason) =
+                                classify_dante_nic(&friendly, &desc, v4, exclusions);
+                            out.push(DetectedInterface {
+                                name: friendly.clone(),
+                                description: desc.clone(),
+                                ipv4: v4.to_string(),
+                                if_index,
+                                link_up,
+                                is_dante_excluded,
+                                exclusion_reason: reason,
+                            });
+                        }
+                    }
+                }
+            }
+            ua = unicast.Next;
+        }
+        ptr = adapter.Next;
+    }
+
+    out.sort_by(|a, b| {
+        a.is_dante_excluded
+            .cmp(&b.is_dante_excluded)
+            .then_with(|| b.link_up.cmp(&a.link_up))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+#[cfg(windows)]
+unsafe fn read_pwstr(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *ptr.add(len) != 0 && len < 512 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_interfaces(exclusions: &ExclusionConfig) -> Vec<DetectedInterface> {
+    enumerate_interfaces_fallback(exclusions)
+}
+
+fn enumerate_interfaces_fallback(exclusions: &ExclusionConfig) -> Vec<DetectedInterface> {
     let Ok(addrs) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
@@ -80,24 +195,13 @@ pub fn enumerate_interfaces(exclusions: &ExclusionConfig) -> Vec<DetectedInterfa
         if !seen.insert(key) {
             continue;
         }
-        let lower_name = iface.name.to_ascii_lowercase();
-        let keyword_hit = exclusions
-            .dante_interface_keywords
-            .iter()
-            .find(|kw| lower_name.contains(&kw.to_ascii_lowercase()))
-            .cloned();
-
-        let (is_dante_excluded, reason) = if let Some(kw) = keyword_hit {
-            (true, format!("Dante/Audio keyword '{kw}'"))
-        } else if v4.is_link_local() {
-            (true, "Link-local 169.254.0.0/16 (Dante/APIPA)".into())
-        } else {
-            (false, String::new())
-        };
-
+        let (is_dante_excluded, reason) = classify_dante_nic(&iface.name, "", v4, exclusions);
         out.push(DetectedInterface {
             name: iface.name,
+            description: String::new(),
             ipv4: v4.to_string(),
+            if_index: 0,
+            link_up: true,
             is_dante_excluded,
             exclusion_reason: reason,
         });
@@ -111,14 +215,39 @@ pub fn enumerate_interfaces(exclusions: &ExclusionConfig) -> Vec<DetectedInterfa
     out
 }
 
-/// Resolves the concrete bind IPv4 for a WAN config, honoring explicit IPs and automatically
-/// matching `interface_name` against live non-Dante NICs when `local_ip` is `"0.0.0.0"`.
-/// Returns `None` if the target interface is locked by Dante audio isolation.
-pub fn resolve_wan_bind_ip(
+fn classify_dante_nic(
+    name: &str,
+    description: &str,
+    v4: Ipv4Addr,
+    exclusions: &ExclusionConfig,
+) -> (bool, String) {
+    let lower_name = name.to_ascii_lowercase();
+    let lower_desc = description.to_ascii_lowercase();
+    let keyword_hit = exclusions
+        .dante_interface_keywords
+        .iter()
+        .find(|kw| {
+            let k = kw.to_ascii_lowercase();
+            lower_name.contains(&k) || lower_desc.contains(&k)
+        })
+        .cloned();
+
+    if let Some(kw) = keyword_hit {
+        (true, format!("Dante/Audio keyword '{kw}'"))
+    } else if v4.is_link_local() {
+        (true, "Link-local 169.254.0.0/16 (Dante/APIPA)".into())
+    } else {
+        (false, String::new())
+    }
+}
+
+/// Resolves the concrete `(bind_ipv4, if_index)` for a WAN config, honoring explicit IPs and
+/// matching friendly adapter names against live non-Dante NICs. Returns `None` if locked by Dante.
+pub fn resolve_wan_binding(
     wan: &WanConfig,
     detected_nics: &[DetectedInterface],
     exclusions: &ExclusionConfig,
-) -> Option<String> {
+) -> Option<(String, u32)> {
     let lower_iface = wan.interface_name.to_ascii_lowercase();
     if exclusions
         .dante_interface_keywords
@@ -144,32 +273,104 @@ pub fn resolve_wan_bind_ip(
                 );
                 return None;
             }
-            return Some(configured.to_string());
+            let matched_idx = detected_nics
+                .iter()
+                .find(|n| !n.is_dante_excluded && n.ipv4 == configured)
+                .map(|n| n.if_index)
+                .unwrap_or(0);
+            return Some((configured.to_string(), matched_idx));
         }
     }
 
-    // Auto-resolve interface IPv4 by matching adapter name (non-Dante only)
+    // Match by friendly adapter name or description (non-Dante only, preferring link_up adapters)
+    let trimmed_iface = wan.interface_name.trim();
     if let Some(nic) = detected_nics.iter().find(|n| {
-        !n.is_dante_excluded && n.name.eq_ignore_ascii_case(wan.interface_name.trim())
+        !n.is_dante_excluded
+            && (n.name.eq_ignore_ascii_case(trimmed_iface)
+                || (!n.description.is_empty() && n.description.eq_ignore_ascii_case(trimmed_iface)))
     }) {
-        return Some(nic.ipv4.clone());
+        return Some((nic.ipv4.clone(), nic.if_index));
     }
 
-    Some("0.0.0.0".to_string())
+    Some(("0.0.0.0".to_string(), 0))
 }
 
-/// Live bound UDP socket paired with its numeric wire `wan_id` and effective bind IP.
+/// Compatibility helper returning just the resolved IPv4 string.
+pub fn resolve_wan_bind_ip(
+    wan: &WanConfig,
+    detected_nics: &[DetectedInterface],
+    exclusions: &ExclusionConfig,
+) -> Option<String> {
+    resolve_wan_binding(wan, detected_nics, exclusions).map(|(ip, _)| ip)
+}
+
+/// Pins a Winsock IPv4 socket to a specific Windows adapter `IfIndex` via `IP_UNICAST_IF`
+/// so Windows routes egress directly out that physical NIC's gateway regardless of route metrics.
+#[cfg(windows)]
+pub fn apply_windows_unicast_if(raw_socket: std::os::windows::io::RawSocket, if_index: u32) {
+    use windows_sys::Win32::Networking::WinSock::{IPPROTO_IP, setsockopt};
+    // WinSock IP_UNICAST_IF == 31, expects interface index in network byte order (big-endian).
+    const IP_UNICAST_IF: i32 = 31;
+    if if_index == 0 {
+        return;
+    }
+    let idx_be = if_index.to_be();
+    let rc = unsafe {
+        setsockopt(
+            raw_socket as usize,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            (&idx_be as *const u32).cast(),
+            std::mem::size_of::<u32>() as i32,
+        )
+    };
+    if rc != 0 {
+        warn!(if_index, rc, "setsockopt(IP_UNICAST_IF) returned non-zero");
+    }
+}
+
+/// Dials an outbound TCP stream pinned to a specific local WAN IPv4 + Windows `IfIndex`.
+pub async fn connect_pinned_tcp(
+    remote: SocketAddr,
+    local_ip: Option<Ipv4Addr>,
+    if_index: u32,
+) -> Result<TcpStream> {
+    if remote.is_ipv4() {
+        let sock = TcpSocket::new_v4()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            apply_windows_unicast_if(sock.as_raw_socket(), if_index);
+        }
+        #[cfg(not(windows))]
+        let _ = if_index;
+
+        if let Some(ip) = local_ip {
+            if !ip.is_unspecified() && !ip.is_loopback() {
+                let _ = sock.bind(SocketAddr::from((ip, 0)));
+            }
+        }
+        let stream = sock.connect(remote).await?;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    } else {
+        let stream = TcpStream::connect(remote).await?;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    }
+}
+
+/// Live bound UDP socket paired with its numeric wire `wan_id`, effective bind IP, and OS `if_index`.
 pub struct BoundWanSocket {
     pub wan_id: String,
     pub wire_wan_id: u16,
     pub configured_ip: String,
     pub effective_bind_ip: String,
+    pub if_index: u32,
     pub socket: Arc<UdpSocket>,
 }
 
-/// Zero-restart pool of bound per-WAN UDP sockets.
-/// Adding, disabling, or removing a WAN updates only the affected socket while
-/// leaving all other active WAN sockets untouched.
+/// Zero-restart pool of bound per-WAN UDP sockets pinned via `IP_UNICAST_IF`.
 pub struct WanSocketPool {
     sockets: HashMap<String, BoundWanSocket>,
     next_wire_id: u16,
@@ -210,11 +411,12 @@ impl WanSocketPool {
         detected_nics: &[DetectedInterface],
         exclusions: &ExclusionConfig,
     ) -> (Vec<String>, Vec<String>) {
-        let mut desired: HashMap<&str, (&WanConfig, String)> = HashMap::new();
+        let mut desired: HashMap<&str, (&WanConfig, String, u32)> = HashMap::new();
         for w in wans {
             if w.enabled {
-                if let Some(bind_ip) = resolve_wan_bind_ip(w, detected_nics, exclusions) {
-                    desired.insert(w.id.as_str(), (w, bind_ip));
+                if let Some((bind_ip, if_index)) = resolve_wan_binding(w, detected_nics, exclusions)
+                {
+                    desired.insert(w.id.as_str(), (w, bind_ip, if_index));
                 }
             }
         }
@@ -224,8 +426,10 @@ impl WanSocketPool {
         for id in existing_ids {
             let needs_drop = match desired.get(id.as_str()) {
                 None => true,
-                Some((cfg, target_bind)) => self.sockets.get(&id).is_some_and(|bound| {
-                    bound.configured_ip != cfg.local_ip || bound.effective_bind_ip != *target_bind
+                Some((cfg, target_bind, target_idx)) => self.sockets.get(&id).is_some_and(|bound| {
+                    bound.configured_ip != cfg.local_ip
+                        || bound.effective_bind_ip != *target_bind
+                        || bound.if_index != *target_idx
                 }),
             };
             if needs_drop {
@@ -239,7 +443,7 @@ impl WanSocketPool {
             if !w.enabled || self.sockets.contains_key(&w.id) {
                 continue;
             }
-            let Some((_, target_bind)) = desired.get(w.id.as_str()) else {
+            let Some((_, target_bind, target_idx)) = desired.get(w.id.as_str()) else {
                 continue;
             };
             let wire_id = *self.wire_id_map.entry(w.id.clone()).or_insert_with(|| {
@@ -248,7 +452,7 @@ impl WanSocketPool {
                 id
             });
 
-            match bind_wan_udp_socket(target_bind) {
+            match bind_wan_udp_socket(target_bind, *target_idx) {
                 Ok(sock) => {
                     let actual_ip = sock
                         .local_addr()
@@ -258,8 +462,9 @@ impl WanSocketPool {
                         wan_id = %w.id,
                         name = %w.name,
                         bind_ip = %actual_ip,
+                        if_index = *target_idx,
                         wire_wan_id = wire_id,
-                        "bound WAN socket live"
+                        "bound WAN socket live (IP_UNICAST_IF pinned)"
                     );
                     self.sockets.insert(
                         w.id.clone(),
@@ -268,6 +473,7 @@ impl WanSocketPool {
                             wire_wan_id: wire_id,
                             configured_ip: w.local_ip.clone(),
                             effective_bind_ip: actual_ip,
+                            if_index: *target_idx,
                             socket: Arc::new(sock),
                         },
                     );
@@ -279,7 +485,7 @@ impl WanSocketPool {
                         bind_ip = %target_bind,
                         "failed to bind WAN socket on '{target_bind}' ({err:#}); falling back to 0.0.0.0"
                     );
-                    if let Ok(sock) = bind_wan_udp_socket("0.0.0.0") {
+                    if let Ok(sock) = bind_wan_udp_socket("0.0.0.0", 0) {
                         self.sockets.insert(
                             w.id.clone(),
                             BoundWanSocket {
@@ -287,6 +493,7 @@ impl WanSocketPool {
                                 wire_wan_id: wire_id,
                                 configured_ip: w.local_ip.clone(),
                                 effective_bind_ip: "0.0.0.0".into(),
+                                if_index: 0,
                                 socket: Arc::new(sock),
                             },
                         );
@@ -300,7 +507,7 @@ impl WanSocketPool {
     }
 }
 
-fn bind_wan_udp_socket(local_ip: &str) -> Result<UdpSocket> {
+fn bind_wan_udp_socket(local_ip: &str, if_index: u32) -> Result<UdpSocket> {
     let ip: Ipv4Addr = local_ip.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
     let addr = SocketAddr::from((ip, 0));
     let raw = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
@@ -308,6 +515,14 @@ fn bind_wan_udp_socket(local_ip: &str) -> Result<UdpSocket> {
     raw.set_reuse_address(true).ok();
     raw.set_send_buffer_size(4 * 1024 * 1024).ok();
     raw.set_recv_buffer_size(4 * 1024 * 1024).ok();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        apply_windows_unicast_if(raw.as_raw_socket(), if_index);
+    }
+    #[cfg(not(windows))]
+    let _ = if_index;
+
     raw.set_nonblocking(true)?;
     raw.bind(&addr.into())
         .with_context(|| format!("binding WAN socket to {addr}"))?;
@@ -351,13 +566,19 @@ mod tests {
         let nics = vec![
             DetectedInterface {
                 name: "Ethernet".into(),
+                description: "Realtek 2.5GbE".into(),
                 ipv4: "192.168.10.24".into(),
+                if_index: 12,
+                link_up: true,
                 is_dante_excluded: false,
                 exclusion_reason: String::new(),
             },
             DetectedInterface {
                 name: "Dante Audio VLAN".into(),
+                description: "Audinate Audio NIC".into(),
                 ipv4: "169.254.18.40".into(),
+                if_index: 19,
+                link_up: true,
                 is_dante_excluded: true,
                 exclusion_reason: "Dante".into(),
             },
@@ -372,8 +593,8 @@ mod tests {
             priority: 1,
         };
         assert_eq!(
-            resolve_wan_bind_ip(&lifi, &nics, &excl).as_deref(),
-            Some("192.168.10.24")
+            resolve_wan_binding(&lifi, &nics, &excl),
+            Some(("192.168.10.24".to_string(), 12))
         );
 
         let dante_wan = WanConfig {
@@ -384,6 +605,6 @@ mod tests {
             enabled: true,
             priority: 9,
         };
-        assert!(resolve_wan_bind_ip(&dante_wan, &nics, &excl).is_none());
+        assert!(resolve_wan_binding(&dante_wan, &nics, &excl).is_none());
     }
 }

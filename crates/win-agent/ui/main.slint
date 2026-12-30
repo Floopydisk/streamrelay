@@ -56,6 +56,17 @@ export struct IngestItem {
     rx-packets: int,
 }
 
+export struct RelayTargetItem {
+    stream-id: int,
+    name: string,
+    protocol: string,
+    remote-addr: string,
+    emitted-packets: int,
+    path-switches: int,
+    out-kb: int,
+    in-kb: int,
+}
+
 export global Theme {
     in-out property <bool> dark: true;
 
@@ -110,7 +121,54 @@ export global Theme {
 
 export global AppData {
     in-out property <string> relay-endpoint: "127.0.0.1:41000";
+    in-out property <bool> relay-auth-configured: false;
     in-out property <bool> relay-connected: true;
+    in-out property <bool> remote-relay-synced: false;
+    in-out property <string> remote-relay-uptime: "0m";
+    in-out property <int> remote-relay-rev: 1;
+    in-out property <string> remote-relay-jitter-ms: "60";
+    in-out property <string> remote-relay-window: "2048";
+    in-out property <string> remote-relay-status-msg: "Waiting for cloud relay sync";
+    in-out property <[RelayTargetItem]> remote-targets: [
+        {
+            stream-id: 1,
+            name: "Castr Primary (vMix)",
+            protocol: "UDP",
+            remote-addr: "127.0.0.1:29001",
+            emitted-packets: 0,
+            path-switches: 0,
+            out-kb: 0,
+            in-kb: 0,
+        },
+        {
+            stream-id: 2,
+            name: "Castr Vertical (OBS)",
+            protocol: "UDP",
+            remote-addr: "127.0.0.1:29002",
+            emitted-packets: 0,
+            path-switches: 0,
+            out-kb: 0,
+            in-kb: 0,
+        },
+        {
+            stream-id: 3,
+            name: "Broadcast Audio (Mixlr / SAM)",
+            protocol: "TCP",
+            remote-addr: "127.0.0.1:29003",
+            emitted-packets: 0,
+            path-switches: 0,
+            out-kb: 0,
+            in-kb: 0,
+        },
+    ];
+    in-out property <string> capture-mode-label: "Per-Process Proxy + Direct Ingests (Fail-Open)";
+    in-out property <string> capture-proxy-addr: "127.0.0.1:10808";
+    in-out property <bool> capture-transparent-enabled: false;
+    in-out property <bool> capture-transparent-active: false;
+    in-out property <bool> capture-windivert-detected: false;
+    in-out property <int> capture-steered-packets: 0;
+    in-out property <int> capture-bypassed-packets: 0;
+    in-out property <string> capture-status-note: "Only enabled apps are steered; all other Windows processes stay untouched.";
     in-out property <string> system-status-label: "System Active";
     in-out property <string> system-status-tone: "ok"; // "ok" | "warn" | "alert"
     in-out property <string> steering-mode: "split"; // "split" | "failover" | "burst"
@@ -289,7 +347,13 @@ export global Logic {
     callback set-secondary-wan(string);
     callback set-steering-mode(string);
     callback update-relay-endpoint(string);
+    callback update-relay-auth-token(string);
+    callback set-transparent-capture(bool);
     callback update-policy-thresholds(string, string, string, string, string);
+    callback relay-fetch-status();
+    callback relay-upsert-target(string, string, string, string);
+    callback relay-remove-target(int);
+    callback relay-update-reorder(string, string);
     callback refresh-interfaces();
     callback refresh-processes();
     callback clear-events();
@@ -1260,6 +1324,11 @@ component WanDeckColumn inherits VerticalLayout {
     in-out property <string> new-wan-iface: "";
     in-out property <string> new-wan-ip: "";
     in-out property <string> relay-draft: AppData.relay-endpoint;
+    in-out property <string> relay-auth-draft: "";
+    in-out property <string> castr-id-draft: "1";
+    in-out property <string> castr-name-draft: "Castr Primary";
+    in-out property <string> castr-proto-draft: "udp";
+    in-out property <string> castr-addr-draft: "";
 
     spacing: 12px;
     alignment: start;
@@ -1765,6 +1834,228 @@ component WanDeckColumn inherits VerticalLayout {
                         }
                     }
                 }
+                HorizontalLayout {
+                    spacing: 8px;
+                    StudioInput {
+                        horizontal-stretch: 1;
+                        text <=> root.relay-auth-draft;
+                        placeholder: AppData.relay-auth-configured
+                            ? "Auth token configured (enter new token to update)"
+                            : "Optional pre-shared auth token (matches relay.toml)";
+                        accepted(val) => {
+                            Logic.update-relay-auth-token(val);
+                            root.relay-auth-draft = "";
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            has-icon: false;
+                            label: "Set Token";
+                            clicked => {
+                                Logic.update-relay-auth-token(root.relay-auth-draft);
+                                root.relay-auth-draft = "";
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            // Live Remote Linux Relay Castr Target Manager (Zero-Restart Remote Hot-Load!)
+            VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 7px;
+                        alignment: start;
+                        Text {
+                            text: "Linux Relay · Live Castr Targets";
+                            font-size: 0.84rem;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+                        StatusPill {
+                            height: 20px;
+                            show-dot: true;
+                            label: AppData.remote-relay-synced
+                                ? "SYNCED · REV #\{AppData.remote-relay-rev} · \{AppData.remote-relay-uptime}"
+                                : "AWAITING RELAY";
+                            fg: AppData.remote-relay-synced ? Theme.emerald : Theme.amber;
+                            bg: AppData.remote-relay-synced ? Theme.emerald-tint : Theme.amber-tint;
+                            stroke: AppData.remote-relay-synced ? Theme.emerald-border : Theme.amber-border;
+                        }
+                    }
+
+                    ActionButton {
+                        icon: @image-url("icons/refresh.svg");
+                        label: "Sync Relay";
+                        clicked => { Logic.relay-fetch-status(); }
+                    }
+                }
+
+                Text {
+                    text: "Hot-load or update Castr SRT/RTMP endpoints on your running Amazon Linux relay without restarting either app.";
+                    font-size: 0.69rem;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                // Inline Push-Live Castr Target Editor
+                Rectangle {
+                    vertical-stretch: 0;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.emerald-border;
+                    background: Theme.glass-sub;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 7px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            StudioInput {
+                                width: 52px;
+                                text <=> root.castr-id-draft;
+                                placeholder: "ID";
+                            }
+                            StudioInput {
+                                horizontal-stretch: 2;
+                                text <=> root.castr-name-draft;
+                                placeholder: "Label (e.g. Castr Main)";
+                            }
+                            FlatPillButton {
+                                label: "UDP/SRT";
+                                active: root.castr-proto-draft == "udp";
+                                active-bg: Theme.cyan-tint;
+                                active-fg: Theme.cyan;
+                                active-border: Theme.cyan-border;
+                                clicked => { root.castr-proto-draft = "udp"; }
+                            }
+                            FlatPillButton {
+                                label: "TCP/RTMP";
+                                active: root.castr-proto-draft == "tcp";
+                                active-bg: Theme.violet-tint;
+                                active-fg: Theme.violet;
+                                active-border: Theme.violet-border;
+                                clicked => { root.castr-proto-draft = "tcp"; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            StudioInput {
+                                horizontal-stretch: 1;
+                                text <=> root.castr-addr-draft;
+                                placeholder: "Castr ingest host:port (e.g. us-east.castr.io:9000)";
+                                accepted(_) => {
+                                    if root.castr-addr-draft != "" {
+                                        Logic.relay-upsert-target(
+                                            root.castr-id-draft,
+                                            root.castr-name-draft,
+                                            root.castr-proto-draft,
+                                            root.castr-addr-draft,
+                                        );
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                ActionButton {
+                                    has-icon: false;
+                                    label: "Push Live";
+                                    tone: "emerald";
+                                    clicked => {
+                                        if root.castr-addr-draft != "" {
+                                            Logic.relay-upsert-target(
+                                                root.castr-id-draft,
+                                                root.castr-name-draft,
+                                                root.castr-proto-draft,
+                                                root.castr-addr-draft,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Active remote targets running on the Linux cloud relay
+                for rt in AppData.remote-targets : Rectangle {
+                    vertical-stretch: 0;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: Theme.glass-card;
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                Text {
+                                    text: "#\{rt.stream-id} · \{rt.name}";
+                                    font-size: 0.78rem;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                                StatusPill {
+                                    height: 18px;
+                                    label: rt.protocol;
+                                    fg: Theme.cyan;
+                                    bg: Theme.cyan-tint;
+                                }
+                            }
+                            Text {
+                                text: "\{rt.remote-addr}  ·  Emitted \{rt.emitted-packets} pkts  ·  Failovers \{rt.path-switches}  ·  \{rt.out-kb} KB out";
+                                font-size: 0.67rem;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 5px;
+                            VerticalLayout {
+                                alignment: center;
+                                FlatPillButton {
+                                    label: "Edit";
+                                    clicked => {
+                                        root.castr-id-draft = "\{rt.stream-id}";
+                                        root.castr-name-draft = rt.name;
+                                        root.castr-proto-draft = rt.protocol == "TCP" ? "tcp" : "udp";
+                                        root.castr-addr-draft = rt.remote-addr;
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                FlatPillButton {
+                                    label: "Del";
+                                    active: true;
+                                    active-bg: Theme.coral-tint;
+                                    active-fg: Theme.coral;
+                                    active-border: Theme.coral-border;
+                                    clicked => { Logic.relay-remove-target(rt.stream-id); }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Active Stream Ingests (live per-stream TX/RX & Tier routing)
@@ -1832,7 +2123,6 @@ component WanDeckColumn inherits VerticalLayout {
                             VerticalLayout {
                                 alignment: center;
                                 StatusPill {
-                                    height: 22px;
                                     label: ing.is-tier1 ? "Tier 1" : "Tier 2";
                                     fg: ing.is-tier1 ? Theme.emerald : Theme.cyan;
                                     bg: ing.is-tier1 ? Theme.emerald-solid-tint : Theme.cyan-solid-tint;
@@ -2075,6 +2365,68 @@ component AppPatchbayColumn inherits VerticalLayout {
             padding: 12px;
             spacing: 10px;
             alignment: start;
+
+            // Fail-Open Per-Process Capture Engine Strip (only enabled apps steered; others untouched)
+            Rectangle {
+                vertical-stretch: 0;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: AppData.capture-transparent-active ? Theme.emerald-border : Theme.border;
+                background: Theme.glass-sub;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: 7px;
+                            alignment: start;
+                            Text {
+                                text: "Per-Process Capture (Fail-Open)";
+                                font-size: 0.76rem;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                                vertical-alignment: center;
+                            }
+                            StatusPill {
+                                height: 18px;
+                                label: AppData.capture-transparent-active ? "WINDIVERT LIVE" : "PROXY \{AppData.capture-proxy-addr}";
+                                fg: AppData.capture-transparent-active ? Theme.emerald : Theme.cyan;
+                                bg: AppData.capture-transparent-active ? Theme.emerald-tint : Theme.cyan-tint;
+                            }
+                        }
+                        Text {
+                            text: "\{AppData.capture-status-note}  (Steered: \{AppData.capture-steered-packets} · Untouched: \{AppData.capture-bypassed-packets})";
+                            font-size: 0.66rem;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 7px;
+                        VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: "Transparent";
+                                font-size: 0.68rem;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            StudioSwitch {
+                                checked: AppData.capture-transparent-enabled;
+                                toggled(val) => { Logic.set-transparent-capture(val); }
+                            }
+                        }
+                    }
+                }
+            }
 
             for app in AppData.apps : Rectangle {
                 vertical-stretch: 0;
