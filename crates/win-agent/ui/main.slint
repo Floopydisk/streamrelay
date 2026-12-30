@@ -19,9 +19,11 @@ import {
     Logic,
 } from "types.slint";
 import {
+    FluentActionBanner,
     FluentBadge,
     FluentIconButton,
     FluentNavItem,
+    FluentProgressBar,
 } from "components/fluent_controls.slint";
 import { OverviewView } from "views/overview_view.slint";
 import { WansView } from "views/wans_view.slint";
@@ -129,6 +131,15 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
+
+                    if AppData.action-busy : VerticalLayout {
+                        alignment: center;
+                        FluentBadge {
+                            show-dot: true;
+                            label: "Working...";
+                            tone: "info";
+                        }
+                    }
 
                     VerticalLayout {
                         alignment: center;
@@ -275,6 +286,15 @@ export component MainWindow inherits Window {
                     background: Theme.layer-bg;
                 }
 
+                if AppData.action-busy : FluentProgressBar {
+                    x: 8px;
+                    y: 1px;
+                    width: parent.width - 16px;
+                    indeterminate: true;
+                    sweep: AppData.busy-sweep;
+                    fill-color: Theme.accent;
+                }
+
                 ScrollView {
                     x: 1px;
                     y: 1px;
@@ -286,7 +306,15 @@ export component MainWindow inherits Window {
                         padding-right: 24px;
                         padding-top: 20px;
                         padding-bottom: 24px;
+                        spacing: 14px;
                         alignment: start;
+
+                        if AppData.action-status != "idle" && AppData.action-message != "" : FluentActionBanner {
+                            status: AppData.action-status;
+                            message: AppData.action-message;
+                            sweep: AppData.busy-sweep;
+                            dismissed => { Logic.dismiss-action-feedback(); }
+                        }
 
                         if root.active-view == "overview" : OverviewView {
                             is-wide: root.is-wide;
@@ -341,12 +369,17 @@ export component MainWindow inherits Window {
                                 width: 6px;
                                 height: 6px;
                                 border-radius: 3px;
-                                background: AppData.relay-connected ? Theme.success-fg : Theme.critical-fg;
+                                background: AppData.relay-connected ? Theme.success-fg
+                                    : AppData.relay-state == "connecting" ? Theme.info-fg
+                                    : Theme.critical-fg;
+                                animate background { duration: 180ms; easing: ease-out; }
                             }
                         }
                         Text {
                             text: AppData.relay-connected
                                 ? "Relay: \{AppData.relay-endpoint}"
+                                : AppData.relay-state == "connecting"
+                                ? "Connecting to \{AppData.relay-endpoint}..."
                                 : "Relay offline: \{AppData.relay-endpoint}";
                             font-size: 11px;
                             color: Theme.text-secondary;

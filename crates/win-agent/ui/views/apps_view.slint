@@ -53,6 +53,11 @@ export component AppsView inherits VerticalLayout {
                     has-icon: true;
                     icon: @image-url("../icons/nav-apps.svg");
                     label: "Scan Installed Apps";
+                    busy: AppData.action-busy && AppData.action-id == "scan-apps";
+                    busy-label: "Scanning...";
+                    completed: AppData.action-status == "completed" && AppData.action-id == "scan-apps";
+                    completed-label: "Scan Complete";
+                    sweep: AppData.busy-sweep;
                     clicked => { Logic.scan-installed-apps(); }
                 }
             }
@@ -63,6 +68,11 @@ export component AppsView inherits VerticalLayout {
                     has-icon: true;
                     icon: @image-url("../icons/refresh.svg");
                     label: "Refresh PIDs";
+                    busy: AppData.action-busy && AppData.action-id == "refresh-procs";
+                    busy-label: "Refreshing...";
+                    completed: AppData.action-status == "completed" && AppData.action-id == "refresh-procs";
+                    completed-label: "Refreshed";
+                    sweep: AppData.busy-sweep;
                     clicked => { Logic.refresh-processes(); }
                 }
             }
@@ -297,6 +307,11 @@ export component AppsView inherits VerticalLayout {
                         has-icon: true;
                         icon: @image-url("../icons/nav-apps.svg");
                         label: "Scan Installed Apps";
+                        busy: AppData.action-busy && AppData.action-id == "scan-apps";
+                        busy-label: "Scanning...";
+                        completed: AppData.action-status == "completed" && AppData.action-id == "scan-apps";
+                        completed-label: "Scan Complete";
+                        sweep: AppData.busy-sweep;
                         clicked => { Logic.scan-installed-apps(); }
                     }
 

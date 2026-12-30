@@ -8,6 +8,7 @@ import {
     FluentButton,
     FluentIconButton,
     FluentProgressBar,
+    FluentSignalBars,
     FluentToggleSwitch,
 } from "fluent_controls.slint";
 
@@ -30,61 +31,86 @@ export component WanChannelCard inherits FluentCard {
         : item.status-tone == "alert" ? Theme.critical-fg
         : Theme.text-tertiary;
 
-    VerticalLayout {
-        padding: 16px;
-        spacing: 12px;
-        alignment: start;
+    HorizontalLayout {
+        spacing: 0px;
 
-        // Top Header: Status dot + ISP Name & Adapter + Status Badge
-        HorizontalLayout {
-            spacing: 10px;
-            alignment: space-between;
-
-            HorizontalLayout {
-                horizontal-stretch: 1;
-                spacing: 10px;
-                alignment: start;
-
-                VerticalLayout {
-                    alignment: start;
-                    padding-top: 6px;
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: root.indicator-color;
-                    }
-                }
-
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 2px;
-                    Text {
-                        text: root.item.name;
-                        font-size: 15px;
-                        font-weight: 600;
-                        color: Theme.text-primary;
-                        overflow: elide;
-                    }
-                    Text {
-                        text: (root.item.is-primary ? "Primary" : (root.item.is-secondary ? "Secondary" : "Standby"))
-                            + "  ·  " + root.item.interface-name + "  ·  " + root.item.local-ip;
-                        font-size: Theme.font-caption;
-                        color: Theme.text-secondary;
-                        overflow: elide;
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                FluentBadge {
-                    show-dot: true;
-                    label: root.item.status-label;
-                    tone: root.badge-tone;
-                }
-            }
+        // Live semantic status rail on left edge of card
+        Rectangle {
+            width: 3px;
+            background: root.indicator-color;
+            animate background { duration: 180ms; easing: ease-out; }
         }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding: 16px;
+            spacing: 12px;
+            alignment: start;
+
+            // Top Header: Status dot + ISP Name & Adapter + Signal Bars + Status Badge
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 10px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: start;
+                        padding-top: 6px;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: root.indicator-color;
+                            animate background { duration: 180ms; easing: ease-out; }
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: root.item.name;
+                            font-size: 15px;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: (root.item.is-primary ? "Primary" : (root.item.is-secondary ? "Secondary" : "Standby"))
+                                + "  ·  " + root.item.interface-name + "  ·  " + root.item.local-ip;
+                            font-size: Theme.font-caption;
+                            color: Theme.text-secondary;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+
+                    VerticalLayout {
+                        alignment: center;
+                        FluentSignalBars {
+                            score: root.item.enabled ? root.item.quality-score : 0.0;
+                            active-color: root.indicator-color;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        FluentBadge {
+                            show-dot: true;
+                            label: root.item.status-label;
+                            tone: root.badge-tone;
+                        }
+                    }
+                }
+            }
 
         // Tabular Telemetry Grid (RTT, Jitter, Loss, Outbound)
         Rectangle {
@@ -243,6 +269,7 @@ export component WanChannelCard inherits FluentCard {
                     clicked => { root.show-overflow = !root.show-overflow; }
                 }
             }
+        }
         }
     }
 }

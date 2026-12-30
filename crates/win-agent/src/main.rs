@@ -313,12 +313,23 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn set_pending_ui_action(ui_weak: &slint::Weak<MainWindow>, id: &str, message: &str) {
+    if let Some(window) = ui_weak.upgrade() {
+        let data = window.global::<AppData>();
+        data.set_action_id(id.into());
+        data.set_action_status("in-progress".into());
+        data.set_action_message(message.into());
+        data.set_action_busy(true);
+    }
+}
+
 fn wire_ui_callbacks(
     ui: &MainWindow,
     cmd_tx: mpsc::Sender<ControlCommand>,
     models: Rc<RefCell<PersistentUiModels>>,
 ) {
     let logic = ui.global::<Logic>();
+    let ui_weak = ui.as_weak();
 
     {
         let tx = cmd_tx.clone();
@@ -413,7 +424,9 @@ fn wire_ui_callbacks(
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui_weak.clone();
         logic.on_update_relay_endpoint(move |endpoint| {
+            set_pending_ui_action(&weak, "apply-endpoint", "Updating cloud relay endpoint...");
             let _ = tx.try_send(ControlCommand::UpdateRelayEndpoint {
                 endpoint: endpoint.to_string(),
             });
@@ -421,7 +434,9 @@ fn wire_ui_callbacks(
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui_weak.clone();
         logic.on_update_relay_auth_token(move |token| {
+            set_pending_ui_action(&weak, "set-token", "Updating pre-shared auth token...");
             let _ = tx.try_send(ControlCommand::UpdateRelayAuthToken {
                 auth_token: token.to_string(),
             });
@@ -435,7 +450,9 @@ fn wire_ui_callbacks(
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui_weak.clone();
         logic.on_update_policy_thresholds(move |loss, rtt, missed, recovery, tier2| {
+            set_pending_ui_action(&weak, "apply-policy", "Applying failover policy thresholds...");
             let loss_failover_pct = loss.trim().parse::<f64>().unwrap_or(4.0);
             let rtt_failover_ms = rtt.trim().parse::<f64>().unwrap_or(180.0);
             let missed_probes_down = missed.trim().parse::<u32>().unwrap_or(3);
@@ -452,13 +469,17 @@ fn wire_ui_callbacks(
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui_weak.clone();
         logic.on_relay_fetch_status(move || {
+            set_pending_ui_action(&weak, "sync-relay", "Syncing live status from cloud relay...");
             let _ = tx.try_send(ControlCommand::RelayFetchStatus);
         });
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui_weak.clone();
         logic.on_relay_upsert_target(move |id_str, name, protocol, remote_addr| {
+            set_pending_ui_action(&weak, "push-target", "Pushing outbound target to cloud relay...");
             let stream_id = id_str.trim().parse::<u32>().unwrap_or(1);
             let _ = tx.try_send(ControlCommand::RelayUpsertTarget {
                 stream_id,
@@ -470,8 +491,10 @@ fn wire_ui_callbacks(
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui_weak.clone();
         logic.on_relay_remove_target(move |stream_id| {
             if stream_id >= 0 {
+                set_pending_ui_action(&weak, "remove-target", "Removing target on cloud relay...");
                 let _ = tx.try_send(ControlCommand::RelayRemoveTarget {
                     stream_id: stream_id as u32,
                 });
@@ -480,7 +503,9 @@ fn wire_ui_callbacks(
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui_weak.clone();
         logic.on_relay_update_reorder(move |win_s, jit_s| {
+            set_pending_ui_action(&weak, "update-reorder", "Updating relay reorder buffer...");
             let max_window = win_s.trim().parse::<usize>().unwrap_or(2048);
             let max_jitter_delay_ms = jit_s.trim().parse::<u64>().unwrap_or(60);
             let _ = tx.try_send(ControlCommand::RelayUpdateReorder {
@@ -491,30 +516,52 @@ fn wire_ui_callbacks(
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui_weak.clone();
         logic.on_refresh_interfaces(move || {
+            set_pending_ui_action(&weak, "refresh-nics", "Scanning host network adapters...");
             let _ = tx.try_send(ControlCommand::RefreshInterfaces);
         });
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui_weak.clone();
         let m = Rc::clone(&models);
         logic.on_refresh_processes(move || {
+            set_pending_ui_action(&weak, "refresh-procs", "Refreshing running processes...");
             m.borrow_mut().icon_cache.clear_misses();
             let _ = tx.try_send(ControlCommand::RefreshProcesses);
         });
     }
     {
         let tx = cmd_tx.clone();
+        let weak = ui_weak.clone();
         let m = Rc::clone(&models);
         logic.on_scan_installed_apps(move || {
+            set_pending_ui_action(&weak, "scan-apps", "Scanning workstation for broadcast apps...");
             m.borrow_mut().icon_cache.clear_misses();
             let _ = tx.try_send(ControlCommand::ScanInstalledApps);
         });
     }
     {
-        let tx = cmd_tx;
+        let tx = cmd_tx.clone();
+        let weak = ui_weak.clone();
         logic.on_clear_events(move || {
+            set_pending_ui_action(&weak, "clear-events", "Clearing event log...");
             let _ = tx.try_send(ControlCommand::ClearEvents);
+        });
+    }
+    {
+        let tx = cmd_tx;
+        let weak = ui_weak;
+        logic.on_dismiss_action_feedback(move || {
+            if let Some(window) = weak.upgrade() {
+                let data = window.global::<AppData>();
+                data.set_action_id("".into());
+                data.set_action_status("idle".into());
+                data.set_action_message("".into());
+                data.set_action_busy(false);
+            }
+            let _ = tx.try_send(ControlCommand::DismissActionFeedback);
         });
     }
 }
@@ -525,6 +572,16 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, models: &mut Persi
     data.set_relay_endpoint(snap.relay_endpoint.clone().into());
     data.set_relay_auth_configured(snap.relay_auth_configured);
     data.set_relay_connected(snap.relay_connected);
+    if !snap.relay_state.is_empty() {
+        data.set_relay_state(snap.relay_state.clone().into());
+    }
+    data.set_action_id(snap.action_feedback.id.clone().into());
+    if !snap.action_feedback.status.is_empty() {
+        data.set_action_status(snap.action_feedback.status.clone().into());
+    }
+    data.set_action_message(snap.action_feedback.message.clone().into());
+    data.set_action_busy(snap.action_feedback.busy);
+    data.set_busy_sweep(snap.busy_sweep);
     if !snap.system_status_label.is_empty() {
         data.set_system_status_label(snap.system_status_label.clone().into());
         data.set_system_status_tone(snap.system_status_tone.clone().into());

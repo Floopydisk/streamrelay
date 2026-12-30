@@ -1,25 +1,95 @@
-import { useState } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, Copy, KeyRound, Loader2, RefreshCw } from 'lucide-react';
 import { DEPLOYMENT_TARGETS, SAFEGUARDS } from '../data/streamBondData';
 import { MediaFrame } from './MediaFrame';
+
+type TokenMode = 'custom' | 'auto';
+type GenerateStatus = 'idle' | 'generating' | 'done';
+
+function createHexToken(bytes = 16): string {
+  const buf = new Uint8Array(bytes);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(buf);
+  } else {
+    for (let i = 0; i < buf.length; i += 1) {
+      buf[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 export function DeploymentSection() {
   const [activeId, setActiveId] = useState(DEPLOYMENT_TARGETS[0].id);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  // Interactive Docker / Coolify env-var token configurator
+  const [tokenMode, setTokenMode] = useState<TokenMode>('custom');
+  const [customToken, setCustomToken] = useState<string>(() => createHexToken(16));
+  const [generateStatus, setGenerateStatus] = useState<GenerateStatus>('idle');
+  const timersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    return () => {
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+    };
+  }, []);
+
+  const scheduleTimer = (fn: () => void, ms: number) => {
+    const id = window.setTimeout(fn, ms);
+    timersRef.current.push(id);
+    return id;
+  };
+
   const activeTarget =
     DEPLOYMENT_TARGETS.find((t) => t.id === activeId) ?? DEPLOYMENT_TARGETS[0];
+
+  const resolvedToken = tokenMode === 'auto' ? 'auto' : customToken.trim() || 'auto';
+
+  const dockerInstallCommand = `docker run -d \\
+  --name stream-bond-relay \\
+  --restart unless-stopped \\
+  -p 41000:41000/udp \\
+  -e STREAM_BOND_AUTH_TOKEN="${resolvedToken}" \\
+  -e STREAM_BOND_BIND_ADDR="0.0.0.0:41000" \\
+  ghcr.io/floopydisk/stream-bond-relay:latest`;
+
+  const dockerEnvBlock = `# Paste into Coolify, Portainer, Railway, or .env (zero shell/file access required)
+STREAM_BOND_AUTH_TOKEN=${resolvedToken}
+STREAM_BOND_BIND_ADDR=0.0.0.0:41000
+STREAM_BOND_MAX_JITTER_MS=60`;
+
+  const activeInstallCommand =
+    activeTarget.id === 'docker' ? dockerInstallCommand : activeTarget.installCommand;
+  const activeSecondaryLabel =
+    activeTarget.id === 'docker'
+      ? 'PaaS Environment Variables (Coolify / Portainer / Railway)'
+      : activeTarget.reloadLabel;
+  const activeSecondaryCommand =
+    activeTarget.id === 'docker' ? dockerEnvBlock : activeTarget.reloadCommand;
 
   const handleCopy = async (key: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedKey(key);
-      window.setTimeout(() => {
+      scheduleTimer(() => {
         setCopiedKey((current) => (current === key ? null : current));
       }, 1800);
     } catch {
       setCopiedKey(null);
     }
+  };
+
+  const handleGenerateToken = () => {
+    if (generateStatus === 'generating') return;
+    setTokenMode('custom');
+    setGenerateStatus('generating');
+    scheduleTimer(() => {
+      setCustomToken(createHexToken(16));
+      setGenerateStatus('done');
+      scheduleTimer(() => {
+        setGenerateStatus('idle');
+      }, 1800);
+    }, 220);
   };
 
   return (
@@ -77,20 +147,139 @@ export function DeploymentSection() {
             </div>
 
             <div className="mt-6 border-t border-[#ECEFF3] pt-4 text-xs text-[#687280]">
-              Configuration file:{' '}
+              Configuration:{' '}
               <span className="font-mono text-[#111418]">{activeTarget.configPath}</span>
             </div>
           </div>
 
           {/* Right Copyable Command Blocks */}
           <div className="lg:col-span-7 p-6 lg:p-8 space-y-6 bg-[#F8F9FA]">
+            {activeTarget.id === 'docker' && (
+              <div className="border border-[#DDE1E7] bg-[#FFFFFF] p-4 sm:p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-4 w-4 text-[#1D4ED8]" aria-hidden="true" />
+                    <span className="text-xs font-semibold text-[#111418]">
+                      Pre-Shared Auth Token Generator (Zero-Shell Setup)
+                    </span>
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label="Container auth token mode"
+                    className="flex border border-[#DDE1E7] bg-[#F1F3F6] p-0.5"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={tokenMode === 'custom'}
+                      onClick={() => setTokenMode('custom')}
+                      className={`px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        tokenMode === 'custom'
+                          ? 'bg-[#FFFFFF] text-[#111418] border border-[#DDE1E7]'
+                          : 'text-[#4A525D] hover:text-[#111418] border border-transparent'
+                      }`}
+                    >
+                      Generate / Custom
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={tokenMode === 'auto'}
+                      onClick={() => setTokenMode('auto')}
+                      className={`px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        tokenMode === 'auto'
+                          ? 'bg-[#FFFFFF] text-[#111418] border border-[#DDE1E7]'
+                          : 'text-[#4A525D] hover:text-[#111418] border border-transparent'
+                      }`}
+                    >
+                      Auto in Logs (auto)
+                    </button>
+                  </div>
+                </div>
+
+                {tokenMode === 'custom' ? (
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={customToken}
+                      onChange={(e) => setCustomToken(e.target.value)}
+                      aria-label="Pre-shared auth token"
+                      spellCheck={false}
+                      className="flex-1 min-w-0 border border-[#DDE1E7] bg-[#F8F9FA] px-3 py-2 font-mono text-xs text-[#111418] focus:border-[#1D4ED8] focus:bg-[#FFFFFF] focus:outline-none"
+                    />
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleGenerateToken}
+                        disabled={generateStatus === 'generating'}
+                        className={`inline-flex items-center gap-1.5 border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          generateStatus === 'done'
+                            ? 'border-[#047857] bg-[#ECFDF5] text-[#047857]'
+                            : 'border-[#DDE1E7] bg-[#FFFFFF] text-[#111418] hover:border-[#111418]'
+                        } disabled:opacity-70`}
+                      >
+                        {generateStatus === 'generating' ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#1D4ED8]" aria-hidden="true" />
+                            <span>Generating...</span>
+                          </>
+                        ) : generateStatus === 'done' ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-[#047857]" aria-hidden="true" />
+                            <span>New Key Ready</span>
+                          </>
+                        ) : (
+                          <>
+                            <RefreshCw className="h-3.5 w-3.5 text-[#4A525D]" aria-hidden="true" />
+                            <span>Regenerate</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCopy('docker-token', resolvedToken)}
+                        className={`inline-flex items-center gap-1.5 border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          copiedKey === 'docker-token'
+                            ? 'border-[#047857] bg-[#ECFDF5] text-[#047857]'
+                            : 'border-[#1D4ED8] bg-[#1D4ED8] text-[#FFFFFF] hover:bg-[#1E40AF]'
+                        }`}
+                      >
+                        {copiedKey === 'docker-token' ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Token Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Copy Token</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="border-l-2 border-[#1D4ED8] bg-[#F8F9FA] px-3 py-2 text-xs leading-relaxed text-[#4A525D]">
+                    With <span className="font-mono text-[#111418]">STREAM_BOND_AUTH_TOKEN=auto</span>,
+                    the container generates a fresh 32-character hex secret on boot and prints a
+                    copyable banner straight to <span className="font-mono text-[#111418]">docker logs</span>{' '}
+                    / your Coolify runtime logs.
+                  </p>
+                )}
+              </div>
+            )}
+
             <div>
               <div className="flex items-center justify-between gap-4 mb-2">
                 <p className="text-xs font-medium text-[#4A525D]">{activeTarget.installLabel}</p>
                 <button
                   type="button"
-                  onClick={() => handleCopy(`${activeTarget.id}-install`, activeTarget.installCommand)}
-                  className="inline-flex items-center gap-1.5 border border-[#DDE1E7] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#111418] hover:border-[#111418] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={() => handleCopy(`${activeTarget.id}-install`, activeInstallCommand)}
+                  className={`inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    copiedKey === `${activeTarget.id}-install`
+                      ? 'border-[#047857] bg-[#ECFDF5] text-[#047857]'
+                      : 'border-[#DDE1E7] bg-[#FFFFFF] text-[#111418] hover:border-[#111418]'
+                  }`}
                 >
                   {copiedKey === `${activeTarget.id}-install` ? (
                     <>
@@ -106,17 +295,21 @@ export function DeploymentSection() {
                 </button>
               </div>
               <pre className="overflow-x-auto border border-[#DDE1E7] bg-[#111418] p-4 font-mono text-xs leading-relaxed text-[#E5E9F0]">
-                <code>{activeTarget.installCommand}</code>
+                <code>{activeInstallCommand}</code>
               </pre>
             </div>
 
             <div>
               <div className="flex items-center justify-between gap-4 mb-2">
-                <p className="text-xs font-medium text-[#4A525D]">{activeTarget.reloadLabel}</p>
+                <p className="text-xs font-medium text-[#4A525D]">{activeSecondaryLabel}</p>
                 <button
                   type="button"
-                  onClick={() => handleCopy(`${activeTarget.id}-reload`, activeTarget.reloadCommand)}
-                  className="inline-flex items-center gap-1.5 border border-[#DDE1E7] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#111418] hover:border-[#111418] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={() => handleCopy(`${activeTarget.id}-reload`, activeSecondaryCommand)}
+                  className={`inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    copiedKey === `${activeTarget.id}-reload`
+                      ? 'border-[#047857] bg-[#ECFDF5] text-[#047857]'
+                      : 'border-[#DDE1E7] bg-[#FFFFFF] text-[#111418] hover:border-[#111418]'
+                  }`}
                 >
                   {copiedKey === `${activeTarget.id}-reload` ? (
                     <>
@@ -132,7 +325,7 @@ export function DeploymentSection() {
                 </button>
               </div>
               <pre className="overflow-x-auto border border-[#DDE1E7] bg-[#111418] p-4 font-mono text-xs leading-relaxed text-[#E5E9F0]">
-                <code>{activeTarget.reloadCommand}</code>
+                <code>{activeSecondaryCommand}</code>
               </pre>
             </div>
           </div>
@@ -145,7 +338,7 @@ export function DeploymentSection() {
           <MediaFrame
             src="/images/server_rack_relay.jpg"
             alt="Enterprise server rack bay with dressed slate and cobalt fiber patch cables"
-            caption="Self-hosted relay topology runs headless on Linux (EC2 / OCI), Windows Server, or minimal Docker containers."
+            caption="Self-hosted relay topology runs headless on Linux (EC2 / OCI), Windows Server, or minimal distroless Docker containers."
             fallbackTitle="Self-Hosted Cloud Relay"
             fallbackSubtitle="Multi-path UDP ingress and single continuous SRT/RTMP forwarder"
             className="h-full"

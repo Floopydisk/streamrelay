@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use linux_relay::{
-    LiveRelayController, RelayConfig, spawn_relay_config_watcher, start_relay_with_config_path,
+    LiveRelayController, RelayConfig, print_startup_auth_notice, spawn_relay_config_watcher,
+    start_relay_with_options,
 };
 use tokio::sync::watch;
 use tracing::{error, info, warn};
@@ -24,6 +25,7 @@ pub const SERVICE_NAME: &str = "StreamBondRelay";
 struct ServiceLaunchParams {
     config_path: PathBuf,
     bind_override: Option<String>,
+    auth_token_override: Option<String>,
 }
 
 #[derive(Default)]
@@ -76,10 +78,15 @@ fn report_status(
 
 /// Connects this process to the Windows Service Control Manager (SCM) and blocks
 /// until the service stops.
-pub fn run_windows_service(config_path: PathBuf, bind_override: Option<String>) -> Result<()> {
+pub fn run_windows_service(
+    config_path: PathBuf,
+    bind_override: Option<String>,
+    auth_token_override: Option<String>,
+) -> Result<()> {
     let _ = LAUNCH_PARAMS.set(ServiceLaunchParams {
         config_path,
         bind_override,
+        auth_token_override,
     });
 
     let mut svc_name = wide_null(SERVICE_NAME);
@@ -191,13 +198,13 @@ fn run_service_runtime(handle_raw: usize) -> Result<()> {
         .get()
         .context("missing service launch parameters")?;
 
-    let raw = std::fs::read_to_string(&params.config_path)
-        .with_context(|| format!("failed to read relay config {}", params.config_path.display()))?;
-    let mut config: RelayConfig = toml::from_str(&raw)
-        .with_context(|| format!("failed to parse relay config {}", params.config_path.display()))?;
-    if let Some(bind) = &params.bind_override {
-        config.ingress.bind_addr = bind.clone();
-    }
+    let loaded = RelayConfig::load_with_env_overrides(
+        &params.config_path,
+        params.bind_override.as_deref(),
+        params.auth_token_override.as_deref(),
+    )?;
+    print_startup_auth_notice(&loaded);
+    let config = loaded.config;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -206,19 +213,22 @@ fn run_service_runtime(handle_raw: usize) -> Result<()> {
 
     rt.block_on(async move {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let running = start_relay_with_config_path(
+        let running = start_relay_with_options(
             config,
             Some(params.config_path.clone()),
+            loaded.env_auth_override.clone(),
             shutdown_rx.clone(),
         )
         .await?;
 
-        if let Err(err) = spawn_relay_config_watcher(
-            params.config_path.clone(),
-            Arc::clone(&running.controller),
-            shutdown_rx.clone(),
-        ) {
-            warn!("could not start relay config file watcher ({err:#}); remote RPC and sc paramchange remain active");
+        if loaded.config_exists_on_disk {
+            if let Err(err) = spawn_relay_config_watcher(
+                params.config_path.clone(),
+                Arc::clone(&running.controller),
+                shutdown_rx.clone(),
+            ) {
+                warn!("could not start relay config file watcher ({err:#}); remote RPC and sc paramchange remain active");
+            }
         }
 
         {

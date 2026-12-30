@@ -72,6 +72,12 @@ export global AppData {
     in-out property <string> relay-endpoint: "127.0.0.1:41000";
     in-out property <bool> relay-auth-configured: false;
     in-out property <bool> relay-connected: true;
+    in-out property <string> relay-state: "connected"; // "connected" | "connecting" | "offline"
+    in-out property <string> action-id: "";
+    in-out property <string> action-status: "idle"; // "idle" | "in-progress" | "completed" | "error"
+    in-out property <string> action-message: "";
+    in-out property <bool> action-busy: false;
+    in-out property <bool> busy-sweep: false;
     in-out property <bool> remote-relay-synced: false;
     in-out property <string> remote-relay-uptime: "0m";
     in-out property <int> remote-relay-rev: 1;
@@ -253,4 +259,5 @@ export global Logic {
     callback refresh-processes();
     callback scan-installed-apps();
     callback clear-events();
+    callback dismiss-action-feedback();
 }

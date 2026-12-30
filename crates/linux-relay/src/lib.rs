@@ -2,13 +2,15 @@ pub mod aggregator;
 pub mod forwarder;
 pub mod receiver;
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use proto::{
     ADMIN_STREAM_ID, PacketFlags, PacketHeader, RelayAdminRequest, RelayAdminResponse,
@@ -65,6 +67,302 @@ fn default_metrics_interval() -> u64 {
     10
 }
 
+impl Default for IngressConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "0.0.0.0:41000".into(),
+            auth_token: String::new(),
+            socket_recv_buffer_bytes: default_sock_buf(),
+            socket_send_buffer_bytes: default_sock_buf(),
+        }
+    }
+}
+
+impl Default for ReorderSection {
+    fn default() -> Self {
+        Self {
+            max_window: default_max_window(),
+            max_jitter_delay_ms: default_max_jitter_ms(),
+            metrics_interval_secs: default_metrics_interval(),
+        }
+    }
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            ingress: IngressConfig::default(),
+            reorder: ReorderSection::default(),
+            targets: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedRelayConfig {
+    pub config: RelayConfig,
+    pub config_exists_on_disk: bool,
+    pub auth_source: &'static str,
+    pub auto_generated_token: Option<String>,
+    pub env_auth_override: Option<String>,
+}
+
+/// Resolves the relay config path, honoring `STREAM_BOND_CONFIG` when the CLI uses the default path.
+pub fn resolve_config_path(cli_path: PathBuf, default_path: &str) -> PathBuf {
+    if cli_path == Path::new(default_path) {
+        if let Ok(env_path) = std::env::var("STREAM_BOND_CONFIG") {
+            let trimmed = env_path.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    cli_path
+}
+
+impl RelayConfig {
+    /// Loads relay configuration from `path` (falling back to built-in defaults if the file
+    /// does not exist) and applies environment variable and CLI overrides so containers can be
+    /// configured without shell or filesystem access.
+    ///
+    /// Supported environment variables:
+    /// - `STREAM_BOND_BIND_ADDR`: UDP ingress bind address (e.g. `0.0.0.0:41000`)
+    /// - `STREAM_BOND_AUTH_TOKEN`: pre-shared auth token, or `auto` to generate one and print it to logs
+    /// - `STREAM_BOND_AUTO_TOKEN`: `1` / `true` to auto-generate a token if none is configured
+    /// - `STREAM_BOND_MAX_WINDOW`: reorder window size in packets (64..=16384)
+    /// - `STREAM_BOND_MAX_JITTER_MS`: max jitter delay in milliseconds (5..=500)
+    /// - `STREAM_BOND_TARGETS`: optional semicolon-separated targets, e.g.
+    ///   `1=udp://us-east.castr.io:9000|Castr Primary;2=tcp://live.castr.io:1935|Castr Vertical`
+    pub fn load_with_env_overrides(
+        path: &Path,
+        cli_bind: Option<&str>,
+        cli_auth_token: Option<&str>,
+    ) -> Result<LoadedRelayConfig> {
+        let (mut config, config_exists_on_disk) = if path.exists() {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read relay config {}", path.display()))?;
+            let parsed: RelayConfig = toml::from_str(&raw)
+                .with_context(|| format!("failed to parse relay config {}", path.display()))?;
+            (parsed, true)
+        } else {
+            (RelayConfig::default(), false)
+        };
+
+        // Bind address precedence: CLI --bind > STREAM_BOND_BIND_ADDR > config file > default
+        if let Ok(env_bind) = std::env::var("STREAM_BOND_BIND_ADDR") {
+            let trimmed = env_bind.trim();
+            if !trimmed.is_empty() {
+                config.ingress.bind_addr = trimmed.to_string();
+            }
+        }
+        if let Some(bind) = cli_bind.map(str::trim).filter(|s| !s.is_empty()) {
+            config.ingress.bind_addr = bind.to_string();
+        }
+
+        // Reorder tuning overrides
+        if let Ok(win_raw) = std::env::var("STREAM_BOND_MAX_WINDOW") {
+            if let Ok(win) = win_raw.trim().parse::<usize>() {
+                config.reorder.max_window = win.clamp(64, 16384);
+            } else if !win_raw.trim().is_empty() {
+                warn!("ignoring invalid STREAM_BOND_MAX_WINDOW='{win_raw}'");
+            }
+        }
+        if let Ok(jit_raw) = std::env::var("STREAM_BOND_MAX_JITTER_MS") {
+            if let Ok(jit) = jit_raw.trim().parse::<u64>() {
+                config.reorder.max_jitter_delay_ms = jit.clamp(5, 500);
+            } else if !jit_raw.trim().is_empty() {
+                warn!("ignoring invalid STREAM_BOND_MAX_JITTER_MS='{jit_raw}'");
+            }
+        }
+
+        // Optional outbound targets via STREAM_BOND_TARGETS
+        if let Ok(targets_raw) = std::env::var("STREAM_BOND_TARGETS") {
+            let parsed = parse_env_targets(&targets_raw);
+            if !parsed.is_empty() {
+                config.targets = parsed;
+            }
+        }
+
+        // Auth token precedence: CLI --auth-token > STREAM_BOND_AUTH_TOKEN > config file
+        let mut auth_source: &'static str = if !config.ingress.auth_token.trim().is_empty() {
+            "config-file"
+        } else {
+            "none"
+        };
+        let mut auto_generated_token: Option<String> = None;
+        let mut env_auth_override: Option<String> = None;
+
+        let env_token = std::env::var("STREAM_BOND_AUTH_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let cli_token = cli_auth_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let auto_flag = std::env::var("STREAM_BOND_AUTO_TOKEN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+        if let Some(tok) = cli_token {
+            if tok.eq_ignore_ascii_case("auto") {
+                let generated = generate_auth_token();
+                config.ingress.auth_token = generated.clone();
+                auto_generated_token = Some(generated.clone());
+                env_auth_override = Some(generated);
+                auth_source = "auto-generated";
+            } else {
+                config.ingress.auth_token = tok.clone();
+                env_auth_override = Some(tok);
+                auth_source = "cli";
+            }
+        } else if let Some(tok) = env_token {
+            if tok.eq_ignore_ascii_case("auto") {
+                let generated = generate_auth_token();
+                config.ingress.auth_token = generated.clone();
+                auto_generated_token = Some(generated.clone());
+                env_auth_override = Some(generated);
+                auth_source = "auto-generated";
+            } else {
+                config.ingress.auth_token = tok.clone();
+                env_auth_override = Some(tok);
+                auth_source = "env";
+            }
+        } else if config.ingress.auth_token.trim().is_empty() && auto_flag {
+            let generated = generate_auth_token();
+            config.ingress.auth_token = generated.clone();
+            auto_generated_token = Some(generated.clone());
+            env_auth_override = Some(generated);
+            auth_source = "auto-generated";
+        } else {
+            config.ingress.auth_token = config.ingress.auth_token.trim().to_string();
+        }
+
+        Ok(LoadedRelayConfig {
+            config,
+            config_exists_on_disk,
+            auth_source,
+            auto_generated_token,
+            env_auth_override,
+        })
+    }
+}
+
+/// Logs clear container-friendly guidance for the active pre-shared auth token configuration.
+pub fn print_startup_auth_notice(loaded: &LoadedRelayConfig) {
+    if let Some(ref token) = loaded.auto_generated_token {
+        println!();
+        println!("========================================================================");
+        println!(" Stream.Bond Relay Pre-Shared Auth Token (auto-generated):");
+        println!("   {token}");
+        println!(" Paste this into Stream.Bond -> Cloud Relay -> Pre-Shared Auth Token.");
+        println!(" To keep a fixed token across restarts, set STREAM_BOND_AUTH_TOKEN.");
+        println!("========================================================================");
+        println!();
+        info!(
+            auth_source = loaded.auth_source,
+            auth_token = %token,
+            "auto-generated pre-shared auth token active"
+        );
+    } else if loaded.auth_source == "none" {
+        warn!(
+            "relay running without an auth token; set STREAM_BOND_AUTH_TOKEN=<secret> \
+             (or STREAM_BOND_AUTH_TOKEN=auto) in your container environment to secure ingress"
+        );
+    } else {
+        info!(
+            auth_source = loaded.auth_source,
+            "pre-shared auth token loaded (zero-filesystem env/CLI override supported)"
+        );
+    }
+}
+
+fn parse_env_targets(raw: &str) -> Vec<TargetConfig> {
+    let mut out = Vec::new();
+    for entry in raw.split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((id_part, rest)) = entry.split_once('=') else {
+            warn!("ignoring malformed STREAM_BOND_TARGETS entry '{entry}' (expected id=proto://host:port|name)");
+            continue;
+        };
+        let Ok(stream_id) = id_part.trim().parse::<u32>() else {
+            warn!("ignoring STREAM_BOND_TARGETS entry with invalid stream_id '{id_part}'");
+            continue;
+        };
+        let (addr_part, name_part) = match rest.split_once('|') {
+            Some((a, n)) => (a.trim(), n.trim()),
+            None => (rest.trim(), ""),
+        };
+        let (protocol, remote_addr) = if let Some(addr) = addr_part.strip_prefix("tcp://") {
+            (ForwardProtocol::Tcp, addr.trim().to_string())
+        } else if let Some(addr) = addr_part.strip_prefix("udp://") {
+            (ForwardProtocol::Udp, addr.trim().to_string())
+        } else {
+            (ForwardProtocol::Udp, addr_part.to_string())
+        };
+        if remote_addr.is_empty() {
+            continue;
+        }
+        let name = if name_part.is_empty() {
+            format!("Target #{stream_id}")
+        } else {
+            name_part.to_string()
+        };
+        out.push(TargetConfig {
+            stream_id,
+            name,
+            protocol,
+            remote_addr,
+            reconnect_backoff_ms: 500,
+        });
+    }
+    out.sort_by_key(|t| t.stream_id);
+    out
+}
+
+fn generate_auth_token() -> String {
+    let mut bytes = [0u8; 16];
+    let mut filled = false;
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+            if file.read_exact(&mut bytes).is_ok() {
+                filled = true;
+            }
+        }
+    }
+
+    if !filled {
+        let now_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = std::process::id() as u64;
+        for chunk in bytes.chunks_exact_mut(8).enumerate() {
+            let (idx, slice) = chunk;
+            let state = RandomState::new();
+            let mut hasher = state.build_hasher();
+            hasher.write_u64(now_nanos.wrapping_add(idx as u64));
+            hasher.write_u64(pid);
+            slice.copy_from_slice(&hasher.finish().to_le_bytes());
+        }
+    }
+
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
 impl From<&TargetConfig> for RelayTargetSpec {
     fn from(t: &TargetConfig) -> Self {
         Self {
@@ -99,6 +397,7 @@ impl From<&RelayTargetSpec> for TargetConfig {
 /// Live shared state enabling zero-restart hot-reload from SIGHUP, disk watcher, Windows SCM, or authenticated client RPC.
 pub struct LiveRelayController {
     config_path: Option<PathBuf>,
+    env_auth_override: Option<String>,
     config: RwLock<RelayConfig>,
     revision: AtomicU64,
     last_self_write_ms: AtomicU64,
@@ -208,6 +507,9 @@ impl LiveRelayController {
         let Some(path) = self.config_path.as_ref() else {
             return Ok(());
         };
+        if !path.exists() {
+            return Ok(());
+        }
         let raw = std::fs::read_to_string(path)?;
         let disk_cfg: RelayConfig = toml::from_str(&raw)?;
         self.forwarders.reconcile_targets(&disk_cfg.targets);
@@ -220,6 +522,9 @@ impl LiveRelayController {
             let mut cfg = self.config.write().unwrap();
             cfg.targets = disk_cfg.targets;
             cfg.reorder = disk_cfg.reorder;
+            if let Some(ref env_token) = self.env_auth_override {
+                cfg.ingress.auth_token = env_token.clone();
+            }
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
         info!(path = %path.display(), "hot-reloaded relay config live from disk");
@@ -350,6 +655,15 @@ pub async fn start_relay_with_config_path(
     config_path: Option<PathBuf>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<RunningRelay> {
+    start_relay_with_options(config, config_path, None, shutdown_rx).await
+}
+
+pub async fn start_relay_with_options(
+    config: RelayConfig,
+    config_path: Option<PathBuf>,
+    env_auth_override: Option<String>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<RunningRelay> {
     let auth_key: Arc<[u8]> = Arc::from(config.ingress.auth_token.as_bytes());
     let receiver = MultiPathReceiver::bind(
         &config.ingress.bind_addr,
@@ -388,6 +702,7 @@ pub async fn start_relay_with_config_path(
 
     let controller = Arc::new(LiveRelayController {
         config_path,
+        env_auth_override,
         config: RwLock::new(config),
         revision: AtomicU64::new(1),
         last_self_write_ms: AtomicU64::new(0),

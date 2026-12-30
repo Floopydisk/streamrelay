@@ -52,6 +52,11 @@ export component WansView inherits VerticalLayout {
                     has-icon: true;
                     icon: @image-url("../icons/refresh.svg");
                     label: "Scan Adapters";
+                    busy: AppData.action-busy && AppData.action-id == "refresh-nics";
+                    busy-label: "Scanning...";
+                    completed: AppData.action-status == "completed" && AppData.action-id == "refresh-nics";
+                    completed-label: "Adapters Updated";
+                    sweep: AppData.busy-sweep;
                     clicked => { Logic.refresh-interfaces(); }
                 }
             }
@@ -209,6 +214,11 @@ export component WansView inherits VerticalLayout {
                         variant: "accent";
                         label: "Bind Live";
                         enabled: root.new-wan-name != "";
+                        busy: AppData.action-busy && AppData.action-id == "add-wan";
+                        busy-label: "Binding...";
+                        completed: AppData.action-status == "completed" && AppData.action-id == "add-wan";
+                        completed-label: "Bound Live";
+                        sweep: AppData.busy-sweep;
                         clicked => {
                             if root.new-wan-name != "" {
                                 Logic.add-wan-link(root.new-wan-name, root.new-wan-iface, root.new-wan-ip);

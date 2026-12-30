@@ -7,13 +7,15 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use linux_relay::{
-    LiveRelayController, RelayConfig, spawn_relay_config_watcher, start_relay_with_config_path,
+    LiveRelayController, RelayConfig, print_startup_auth_notice, resolve_config_path,
+    spawn_relay_config_watcher, start_relay_with_options,
 };
 use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const DEFAULT_CONFIG_PATH: &str = "config/linux-relay.toml";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -22,13 +24,17 @@ const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
     about = "Cross-platform multi-path UDP stream bonding relay for Linux and Windows servers"
 )]
 struct Cli {
-    /// Path to the relay TOML configuration file
-    #[arg(short, long, default_value = "config/linux-relay.toml")]
+    /// Path to the relay TOML configuration file (or set STREAM_BOND_CONFIG)
+    #[arg(short, long, default_value = DEFAULT_CONFIG_PATH)]
     config: PathBuf,
 
-    /// Optional override for the UDP ingress bind address (e.g. 0.0.0.0:41000)
+    /// Optional override for the UDP ingress bind address (or set STREAM_BOND_BIND_ADDR)
     #[arg(long)]
     bind: Option<String>,
+
+    /// Optional pre-shared auth token override (or "auto" to generate one; or set STREAM_BOND_AUTH_TOKEN)
+    #[arg(long)]
+    auth_token: Option<String>,
 
     /// Validate configuration and exit
     #[arg(long)]
@@ -84,10 +90,16 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     init_logging(cli.log_file.as_deref());
 
+    let config_path = resolve_config_path(cli.config, DEFAULT_CONFIG_PATH);
+
     if cli.service {
         #[cfg(windows)]
         {
-            return windows_service::run_windows_service(cli.config, cli.bind);
+            return windows_service::run_windows_service(
+                config_path,
+                cli.bind,
+                cli.auth_token,
+            );
         }
         #[cfg(not(windows))]
         {
@@ -95,24 +107,26 @@ fn main() -> Result<()> {
         }
     }
 
-    let raw = std::fs::read_to_string(&cli.config)
-        .with_context(|| format!("failed to read relay config {}", cli.config.display()))?;
-    let mut config: RelayConfig = toml::from_str(&raw)
-        .with_context(|| format!("failed to parse relay config {}", cli.config.display()))?;
-
-    if let Some(bind) = cli.bind {
-        config.ingress.bind_addr = bind;
-    }
+    let loaded = RelayConfig::load_with_env_overrides(
+        &config_path,
+        cli.bind.as_deref(),
+        cli.auth_token.as_deref(),
+    )?;
+    let config = loaded.config.clone();
 
     if cli.validate_config {
         info!(
             bind = %config.ingress.bind_addr,
             targets = config.targets.len(),
             auth_enabled = !config.ingress.auth_token.is_empty(),
+            auth_source = loaded.auth_source,
+            config_on_disk = loaded.config_exists_on_disk,
             "relay configuration is valid"
         );
         return Ok(());
     }
+
+    print_startup_auth_notice(&loaded);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -124,31 +138,36 @@ fn main() -> Result<()> {
             bind = %config.ingress.bind_addr,
             targets = config.targets.len(),
             auth_enabled = !config.ingress.auth_token.is_empty(),
+            auth_source = loaded.auth_source,
+            config_on_disk = loaded.config_exists_on_disk,
             max_window = config.reorder.max_window,
             max_jitter_ms = config.reorder.max_jitter_delay_ms,
             "starting stream-bond cloud relay"
         );
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let running = start_relay_with_config_path(
+        let running = start_relay_with_options(
             config,
-            Some(cli.config.clone()),
+            Some(config_path.clone()),
+            loaded.env_auth_override.clone(),
             shutdown_rx.clone(),
         )
         .await?;
 
-        if let Err(err) = spawn_relay_config_watcher(
-            cli.config.clone(),
-            Arc::clone(&running.controller),
-            shutdown_rx.clone(),
-        ) {
-            warn!("could not start relay config file watcher ({err:#}); manual reload remains active");
+        if loaded.config_exists_on_disk {
+            if let Err(err) = spawn_relay_config_watcher(
+                config_path.clone(),
+                Arc::clone(&running.controller),
+                shutdown_rx.clone(),
+            ) {
+                warn!("could not start relay config file watcher ({err:#}); manual reload remains active");
+            }
         }
 
         info!(
             local_addr = %running.local_addr,
-            config = %cli.config.display(),
-            "stream-bond cloud relay active (live disk hot-reload + remote RPC armed)"
+            config = %config_path.display(),
+            "stream-bond cloud relay active (remote RPC + env/disk reload armed)"
         );
 
         wait_for_signals(Arc::clone(&running.controller)).await;

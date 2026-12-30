@@ -2,7 +2,7 @@
 
 import { Theme } from "../theme.slint";
 
-// WinUI 3 Button: Standard, Accent, Subtle, and Danger variants
+// WinUI 3 Stateful Button: Standard, Accent, Subtle, Danger + In-Progress / Completed / Failed feedback
 export component FluentButton inherits Rectangle {
     in property <string> label: "";
     in property <image> icon;
@@ -11,17 +11,33 @@ export component FluentButton inherits Rectangle {
     in property <bool> active: false;
     in property <bool> enabled: true;
     in property <bool> compact: false;
+    in property <bool> busy: false;
+    in property <string> busy-label: "";
+    in property <bool> completed: false;
+    in property <string> completed-label: "";
+    in property <bool> failed: false;
+    in property <bool> sweep: false;
     callback clicked();
+
+    property <bool> is-interactive: root.enabled && !root.busy;
+    property <string> display-label:
+        root.busy ? (root.busy-label != "" ? root.busy-label : root.label)
+        : root.completed ? (root.completed-label != "" ? root.completed-label : root.label)
+        : root.label;
 
     horizontal-stretch: 0;
     vertical-stretch: 0;
     height: root.compact ? 28px : 32px;
     border-radius: Theme.radius-control;
-    border-width: root.variant == "subtle" && !root.active ? 0px : 1px;
+    border-width: root.variant == "subtle" && !root.active && !root.busy && !root.completed && !root.failed ? 0px : 1px;
     opacity: root.enabled ? 1.0 : 0.45;
+    clip: true;
 
     background:
-        root.variant == "accent" ? (
+        root.failed ? Theme.critical-bg
+        : root.completed ? Theme.success-bg
+        : root.busy ? Theme.info-bg
+        : root.variant == "accent" ? (
             ta.pressed ? Theme.accent-pressed
             : ta.has-hover ? Theme.accent-hover
             : Theme.accent
@@ -45,26 +61,60 @@ export component FluentButton inherits Rectangle {
         );
 
     border-color:
-        root.variant == "accent" ? Theme.accent
+        root.failed ? Theme.critical-border
+        : root.completed ? Theme.success-border
+        : root.busy ? Theme.info-border
+        : root.variant == "accent" ? Theme.accent
         : root.variant == "danger" ? (ta.has-hover ? Theme.critical-border : Theme.control-stroke)
         : root.active ? Theme.accent-subtle-border
         : (ta.has-hover ? Theme.control-stroke-strong : Theme.control-stroke);
 
-    animate background { duration: 90ms; easing: ease-out; }
+    animate background { duration: 110ms; easing: ease-out; }
+    animate border-color { duration: 110ms; easing: ease-out; }
 
     ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
+        enabled: root.is-interactive;
+        mouse-cursor: root.is-interactive ? pointer : default;
         clicked => { root.clicked(); }
     }
 
     HorizontalLayout {
-        padding-left: root.label == "" ? 8px : (root.compact ? 10px : 12px);
-        padding-right: root.label == "" ? 8px : (root.compact ? 10px : 12px);
+        padding-left: root.display-label == "" ? 8px : (root.compact ? 10px : 12px);
+        padding-right: root.display-label == "" ? 8px : (root.compact ? 10px : 12px);
         spacing: 6px;
         alignment: center;
 
-        if root.has-icon : VerticalLayout {
+        if root.busy : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: Theme.info-fg;
+            }
+        }
+
+        if !root.busy && root.completed : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: Theme.success-fg;
+            }
+        }
+
+        if !root.busy && !root.completed && root.failed : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                background: Theme.critical-fg;
+            }
+        }
+
+        if !root.busy && !root.completed && !root.failed && root.has-icon : VerticalLayout {
             alignment: center;
             Image {
                 source: root.icon;
@@ -78,17 +128,30 @@ export component FluentButton inherits Rectangle {
             }
         }
 
-        if root.label != "" : Text {
-            text: root.label;
+        if root.display-label != "" : Text {
+            text: root.display-label;
             font-size: root.compact ? Theme.font-caption : Theme.font-body;
-            font-weight: root.variant == "accent" || root.active ? 600 : 400;
+            font-weight: root.variant == "accent" || root.active || root.busy || root.completed || root.failed ? 600 : 400;
             color:
-                root.variant == "accent" ? Theme.text-on-accent
+                root.failed ? Theme.critical-fg
+                : root.completed ? Theme.success-fg
+                : root.busy ? Theme.info-fg
+                : root.variant == "accent" ? Theme.text-on-accent
                 : root.variant == "danger" ? Theme.critical-fg
                 : root.active ? Theme.accent-text
                 : Theme.text-primary;
             vertical-alignment: center;
         }
+    }
+
+    // Animated bottom progress runner while the action is in progress
+    if root.busy : Rectangle {
+        x: root.sweep ? (parent.width - self.width) : 0px;
+        y: parent.height - 2px;
+        width: parent.width * 0.42;
+        height: 2px;
+        background: Theme.info-fg;
+        animate x { duration: 480ms; easing: ease-in-out; }
     }
 }
 
@@ -379,23 +442,186 @@ export component FluentInfoBar inherits Rectangle {
     }
 }
 
-// WinUI 3 Thin ProgressBar (3px height)
+// WinUI 3 Thin ProgressBar (3px height) — smooth determinate fill & indeterminate sweep mode
 export component FluentProgressBar inherits Rectangle {
     in property <float> value: 0.0; // 0.0 .. 100.0
     in property <color> fill-color: Theme.accent;
+    in property <bool> indeterminate: false;
+    in property <bool> sweep: false;
 
     height: 3px;
     border-radius: 1.5px;
     background: Theme.progress-track;
     clip: true;
 
-    Rectangle {
+    if !root.indeterminate : Rectangle {
         x: 0px;
         y: 0px;
         height: parent.height;
         width: parent.width * clamp(root.value, 0.0, 100.0) / 100.0;
         border-radius: 1.5px;
         background: root.fill-color;
+        animate width { duration: 220ms; easing: ease-out; }
+        animate background { duration: 180ms; easing: ease-out; }
+    }
+
+    if root.indeterminate : Rectangle {
+        x: root.sweep ? (parent.width - self.width) : 0px;
+        y: 0px;
+        height: parent.height;
+        width: parent.width * 0.34;
+        border-radius: 1.5px;
+        background: root.fill-color;
+        animate x { duration: 480ms; easing: ease-in-out; }
+    }
+}
+
+// WinUI 3 Live Action Feedback Strip (In Progress -> Completed / Failed)
+export component FluentActionBanner inherits Rectangle {
+    in property <string> status: "idle"; // "idle" | "in-progress" | "completed" | "error"
+    in property <string> message: "";
+    in property <bool> sweep: false;
+    callback dismissed();
+
+    property <color> fg:
+        root.status == "completed" ? Theme.success-fg
+        : root.status == "error" ? Theme.critical-fg
+        : Theme.info-fg;
+
+    vertical-stretch: 0;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    clip: true;
+    border-color:
+        root.status == "completed" ? Theme.success-border
+        : root.status == "error" ? Theme.critical-border
+        : Theme.info-border;
+    background:
+        root.status == "completed" ? Theme.success-bg
+        : root.status == "error" ? Theme.critical-bg
+        : Theme.info-bg;
+
+    animate background { duration: 140ms; easing: ease-out; }
+    animate border-color { duration: 140ms; easing: ease-out; }
+
+    VerticalLayout {
+        spacing: 0px;
+
+        if root.status == "in-progress" : FluentProgressBar {
+            indeterminate: true;
+            sweep: root.sweep;
+            fill-color: Theme.info-fg;
+        }
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 10px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 10px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 8px;
+                alignment: start;
+
+                VerticalLayout {
+                    alignment: center;
+                    FluentBadge {
+                        show-dot: true;
+                        label: root.status == "in-progress" ? "In Progress"
+                            : root.status == "completed" ? "Completed"
+                            : "Action Failed";
+                        tone: root.status == "in-progress" ? "info"
+                            : root.status == "completed" ? "ok"
+                            : "alert";
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.message;
+                    font-size: Theme.font-body;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FluentButton {
+                    compact: true;
+                    variant: "subtle";
+                    label: "Dismiss";
+                    clicked => { root.dismissed(); }
+                }
+            }
+        }
+    }
+}
+
+// Live 5-bar Signal Strength Meter for WAN link cards
+export component FluentSignalBars inherits HorizontalLayout {
+    in property <float> score: 0.0; // 0..100
+    in property <color> active-color: Theme.success-fg;
+
+    spacing: 2px;
+    alignment: end;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: 16px;
+
+    VerticalLayout {
+        alignment: end;
+        Rectangle {
+            width: 3px;
+            height: 4px;
+            border-radius: 1px;
+            background: root.score >= 15.0 ? root.active-color : Theme.progress-track;
+            animate background { duration: 180ms; easing: ease-out; }
+        }
+    }
+    VerticalLayout {
+        alignment: end;
+        Rectangle {
+            width: 3px;
+            height: 7px;
+            border-radius: 1px;
+            background: root.score >= 35.0 ? root.active-color : Theme.progress-track;
+            animate background { duration: 180ms; easing: ease-out; }
+        }
+    }
+    VerticalLayout {
+        alignment: end;
+        Rectangle {
+            width: 3px;
+            height: 10px;
+            border-radius: 1px;
+            background: root.score >= 55.0 ? root.active-color : Theme.progress-track;
+            animate background { duration: 180ms; easing: ease-out; }
+        }
+    }
+    VerticalLayout {
+        alignment: end;
+        Rectangle {
+            width: 3px;
+            height: 13px;
+            border-radius: 1px;
+            background: root.score >= 75.0 ? root.active-color : Theme.progress-track;
+            animate background { duration: 180ms; easing: ease-out; }
+        }
+    }
+    VerticalLayout {
+        alignment: end;
+        Rectangle {
+            width: 3px;
+            height: 16px;
+            border-radius: 1px;
+            background: root.score >= 90.0 ? root.active-color : Theme.progress-track;
+            animate background { duration: 180ms; easing: ease-out; }
+        }
     }
 }
 
@@ -524,7 +750,7 @@ export component FluentPivotTab inherits Rectangle {
     }
 }
 
-// WinUI 3 KPI Summary Card (clean, structured, no decorative glows)
+// WinUI 3 KPI Summary Card (clean, structured, subtle left semantic accent rail)
 export component FluentKpiTile inherits FluentCard {
     in property <string> label;
     in property <string> value;
@@ -533,51 +759,64 @@ export component FluentKpiTile inherits FluentCard {
     in property <image> icon;
     in property <bool> has-icon: false;
     in property <color> icon-color: Theme.text-secondary;
+    in property <bool> show-accent: false;
+    in property <color> accent-color: Theme.accent;
 
     horizontal-stretch: 1;
 
-    VerticalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        padding-top: 12px;
-        padding-bottom: 12px;
-        spacing: 4px;
-        alignment: start;
+    HorizontalLayout {
+        spacing: 0px;
 
-        HorizontalLayout {
-            spacing: 6px;
-            alignment: space-between;
-            Text {
-                text: root.label;
-                font-size: Theme.font-caption;
-                color: Theme.text-secondary;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            if root.has-icon : VerticalLayout {
-                alignment: center;
-                Image {
-                    source: root.icon;
-                    width: 14px;
-                    height: 14px;
-                    colorize: root.icon-color;
+        if root.show-accent : Rectangle {
+            width: 3px;
+            background: root.accent-color;
+            animate background { duration: 180ms; easing: ease-out; }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 4px;
+            alignment: start;
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: space-between;
+                Text {
+                    text: root.label;
+                    font-size: Theme.font-caption;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.has-icon : VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: root.icon;
+                        width: 14px;
+                        height: 14px;
+                        colorize: root.icon-color;
+                    }
                 }
             }
-        }
 
-        Text {
-            text: root.value;
-            font-size: 18px;
-            font-weight: 600;
-            color: root.value-color;
-            overflow: elide;
-        }
+            Text {
+                text: root.value;
+                font-size: 18px;
+                font-weight: 600;
+                color: root.value-color;
+                overflow: elide;
+            }
 
-        if root.sublabel != "" : Text {
-            text: root.sublabel;
-            font-size: 11px;
-            color: Theme.text-tertiary;
-            overflow: elide;
+            if root.sublabel != "" : Text {
+                text: root.sublabel;
+                font-size: 11px;
+                color: Theme.text-tertiary;
+                overflow: elide;
+            }
         }
     }
 }

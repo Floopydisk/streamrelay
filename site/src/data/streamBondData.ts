@@ -284,30 +284,31 @@ journalctl -u stream-bond-relay.service -f`,
   },
   {
     id: 'docker',
-    label: 'Docker (GHCR)',
+    label: 'Docker / Coolify (GHCR)',
     shortLabel: 'Docker',
     quickCommand:
-      'docker run -d --name stream-bond-relay --restart unless-stopped -p 41000:41000/udp -v $(pwd)/relay-config:/etc/stream-bond ghcr.io/floopydisk/stream-bond-relay:latest',
-    platformNote: 'Minimal Debian Slim Image · Published automatically on every v* release tag',
+      'docker run -d --name stream-bond-relay --restart unless-stopped -p 41000:41000/udp -e STREAM_BOND_AUTH_TOKEN=auto ghcr.io/floopydisk/stream-bond-relay:latest',
+    platformNote: 'Distroless Debian Non-Root Image · Zero shell or file mount required',
     summary:
-      'Deploy the headless relay container straight from GitHub Container Registry. Mount the config directory so editors that write atomically trigger live inotify reloads without restarting the container.',
-    installLabel: 'Pull and run headless relay container',
+      'Deploy straight to Coolify, Portainer, Railway, or Docker without shell or filesystem access. Pass your pre-shared key via STREAM_BOND_AUTH_TOKEN, or set it to "auto" to generate a secure 32-character token on boot and print it in container logs.',
+    installLabel: 'Run headless container with env vars (no volume mount or shell needed)',
     installCommand: `docker run -d \\
   --name stream-bond-relay \\
   --restart unless-stopped \\
   -p 41000:41000/udp \\
-  -v $(pwd)/relay-config:/etc/stream-bond \\
-  ghcr.io/floopydisk/stream-bond-relay:latest \\
-  --config /etc/stream-bond/linux-relay.toml`,
-    reloadLabel: 'Live reload inside container',
-    reloadCommand: `# Edit relay-config/linux-relay.toml (auto-reloads live) or send SIGHUP:
-docker kill -s HUP stream-bond-relay
-docker logs -f stream-bond-relay`,
-    configPath: '/etc/stream-bond/linux-relay.toml (directory mount)',
+  -e STREAM_BOND_AUTH_TOKEN="auto" \\
+  -e STREAM_BOND_BIND_ADDR="0.0.0.0:41000" \\
+  ghcr.io/floopydisk/stream-bond-relay:latest`,
+    reloadLabel: 'View auto-generated token in logs or reload mounted config',
+    reloadCommand: `# Read the printed STREAM_BOND_AUTH_TOKEN from startup logs:
+docker logs stream-bond-relay
+# Optional live reload if mounting -v $(pwd)/relay-config:/etc/streambond:
+docker kill -s HUP stream-bond-relay`,
+    configPath: 'Env vars (STREAM_BOND_AUTH_TOKEN) or /etc/streambond/linux-relay.toml',
     highlights: [
-      'Tagged with exact SemVer (vX.Y.Z) and latest on GitHub Releases',
-      'Runs as non-root streambond user with minimal runtime footprint',
-      'Directory mount preserves inotify hot-reload across editor saves',
+      'Zero shell or filesystem access required — configure entirely via environment variables',
+      'Set STREAM_BOND_AUTH_TOKEN=auto to auto-generate and log a copyable 32-char secret',
+      'Distroless non-root image with writable /etc/streambond for live remote Admin RPC updates',
     ],
   },
   {
@@ -453,25 +454,47 @@ Set-NetIPInterface -InterfaceAlias "Ethernet-Primary"   -AutomaticMetric Disable
     ],
   },
   {
+    id: 'docker-no-shell-token',
+    category: 'docker',
+    categoryLabel: 'Docker & Relay',
+    question: 'How do I set or get the pre-shared auth token in Docker or Coolify without shell or filesystem access?',
+    answer: [
+      'The official GHCR relay image runs on gcr.io/distroless/cc-debian12:nonroot for minimal attack surface, so it intentionally has no interactive shell or editor inside the container. You never need to open a container terminal or edit linux-relay.toml to configure authentication.',
+      'Instead, set STREAM_BOND_AUTH_TOKEN in your platform environment variables (Coolify, Portainer, Railway, or docker run -e). Provide your own secret string—or set STREAM_BOND_AUTH_TOKEN=auto and the relay will generate a cryptographically random 32-character hex token on startup and print it in a banner in the container logs ready to paste into the Windows desktop app.',
+      'Once your Windows client connects, you can manage Castr SRT/RTMP targets and jitter-buffer settings remotely via authenticated Admin RPC—or pre-seed targets with STREAM_BOND_TARGETS.',
+    ],
+    codeSnippet: {
+      label: 'Zero-mount environment variables (Coolify / Portainer / Railway)',
+      code: `# Provide your own key, or use "auto" to print a generated token in container logs
+STREAM_BOND_AUTH_TOKEN=auto
+STREAM_BOND_BIND_ADDR=0.0.0.0:41000
+STREAM_BOND_MAX_JITTER_MS=60
+# Optional pre-seeded targets: id=proto://host:port|Name;...
+STREAM_BOND_TARGETS=1=udp://ingest.castr.io:9000|Castr SRT`,
+    },
+  },
+  {
     id: 'docker-relay-config',
     category: 'docker',
     categoryLabel: 'Docker & Relay',
-    question: 'How should I mount linux-relay.toml in Docker so live disk hot-reload works reliably?',
+    question: 'If I do mount linux-relay.toml in Docker, how do I keep live disk hot-reload working?',
     answer: [
-      'Mount the parent directory (for example -v $(pwd)/relay-config:/etc/stream-bond) rather than mounting a single file path directly. Many editors (vim, nano, sed -i, VS Code) save files by writing a temporary file and atomically renaming it, which replaces the file inode and breaks single-file Docker bind mounts.',
-      'With a directory mount, stream-bond-relay receives native Linux inotify events on every edit and reloads targets and jitter-buffer settings within 250 ms without restarting the container or dropping live Castr sessions. You can also edit targets remotely from the Windows desktop UI via authenticated Admin RPC.',
+      'Mounts are optional when using environment variables or remote Admin RPC. If you prefer managing a TOML file on the host, mount the parent directory (-v $(pwd)/relay-config:/etc/streambond) rather than mounting a single file path directly. Editors such as vim, nano, and VS Code save atomically by replacing the file inode, which breaks single-file bind mounts.',
+      'With a directory mount, stream-bond-relay receives native Linux inotify events on every edit and reloads targets and jitter-buffer settings within 250 ms without restarting the container or dropping live Castr sessions. Environment-supplied STREAM_BOND_AUTH_TOKEN values remain pinned across reloads.',
     ],
     codeSnippet: {
-      label: 'Recommended docker-compose.yml with directory mount and UDP buffer tuning',
+      label: 'docker-compose.yml with env auth token and optional directory mount',
       code: `services:
   stream-bond-relay:
     image: ghcr.io/floopydisk/stream-bond-relay:latest
     restart: unless-stopped
     ports:
       - "41000:41000/udp"
+    environment:
+      - STREAM_BOND_AUTH_TOKEN=\${STREAM_BOND_AUTH_TOKEN:-auto}
+      - STREAM_BOND_BIND_ADDR=0.0.0.0:41000
     volumes:
-      - ./relay-config:/etc/stream-bond
-    command: ["--config", "/etc/stream-bond/linux-relay.toml"]
+      - ./relay-config:/etc/streambond
     sysctls:
       - net.core.rmem_max=16777216
       - net.core.wmem_max=16777216`,
@@ -483,8 +506,8 @@ Set-NetIPInterface -InterfaceAlias "Ethernet-Primary"   -AutomaticMetric Disable
     categoryLabel: 'Docker & Relay',
     question: 'Which cloud firewall ports and authentication settings are required for the Docker or Linux relay?',
     answer: [
-      'Only one inbound port is required on your relay host: UDP 41000 (or whichever port you configure under [ingress].bind_addr). Outbound TCP/UDP access from the relay to your Castr SRT/RTMP or radio ingest endpoints must be permitted.',
-      'Always set a strong pre-shared key in [ingress].auth_token on both the relay and Windows client. Every data packet, health probe, and remote Admin RPC command is authenticated before processing, and malformed or unauthenticated UDP scans are dropped immediately.',
+      'Only one inbound port is required on your relay host: UDP 41000 (or whichever port you set in STREAM_BOND_BIND_ADDR / [ingress].bind_addr). Outbound TCP/UDP access from the relay to your Castr SRT/RTMP or radio ingest endpoints must be permitted.',
+      'Always set a strong pre-shared key via STREAM_BOND_AUTH_TOKEN (or [ingress].auth_token) on both the relay and Windows client. Every data packet, health probe, and remote Admin RPC command is authenticated before processing, and malformed or unauthenticated UDP scans are dropped immediately.',
     ],
   },
   {

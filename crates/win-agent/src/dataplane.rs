@@ -27,9 +27,9 @@ use crate::process::{
     scan_running_processes,
 };
 use crate::state::{
-    AgentConfig, AppRuleConfig, AppViewModel, ControlCommand, DetectedInterface, EventLogEntry,
-    IngestConfig, IngestViewModel, LiveSnapshot, RemoteRelayViewModel, RuntimeState, WanConfig,
-    WanViewModel,
+    ActionFeedback, AgentConfig, AppRuleConfig, AppViewModel, ControlCommand, DetectedInterface,
+    EventLogEntry, IngestConfig, IngestViewModel, LiveSnapshot, RemoteRelayViewModel, RuntimeState,
+    WanConfig, WanViewModel,
 };
 
 struct IngestFrame {
@@ -98,6 +98,107 @@ impl WanInboundRate {
             } else {
                 break;
             }
+        }
+    }
+}
+
+/// Tracks the currently active or recently completed UI action so controls can show
+/// deterministic In Progress -> Completed / Error states with RPC timeout protection.
+struct ActionStateTracker {
+    id: String,
+    status: String, // "idle" | "in-progress" | "completed" | "error"
+    message: String,
+    busy: bool,
+    pending_rpc_req_id: Option<u64>,
+    updated_at: Instant,
+}
+
+impl Default for ActionStateTracker {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            status: "idle".into(),
+            message: String::new(),
+            busy: false,
+            pending_rpc_req_id: None,
+            updated_at: Instant::now(),
+        }
+    }
+}
+
+impl ActionStateTracker {
+    fn begin(&mut self, id: &str, message: impl Into<String>, rpc_req_id: Option<u64>, now: Instant) {
+        self.id = id.to_string();
+        self.status = "in-progress".into();
+        self.message = message.into();
+        self.busy = true;
+        self.pending_rpc_req_id = rpc_req_id;
+        self.updated_at = now;
+    }
+
+    fn complete(&mut self, id: &str, message: impl Into<String>, now: Instant) {
+        self.id = id.to_string();
+        self.status = "completed".into();
+        self.message = message.into();
+        self.busy = false;
+        self.pending_rpc_req_id = None;
+        self.updated_at = now;
+    }
+
+    fn fail(&mut self, id: &str, message: impl Into<String>, now: Instant) {
+        self.id = id.to_string();
+        self.status = "error".into();
+        self.message = message.into();
+        self.busy = false;
+        self.pending_rpc_req_id = None;
+        self.updated_at = now;
+    }
+
+    fn dismiss(&mut self) {
+        self.id.clear();
+        self.status = "idle".into();
+        self.message.clear();
+        self.busy = false;
+        self.pending_rpc_req_id = None;
+    }
+
+    fn resolve_rpc(&mut self, req_id: u64, ok: bool, message: String, now: Instant) {
+        let matches_pending = self.pending_rpc_req_id.is_some_and(|pending| pending == req_id)
+            || (self.busy && matches!(self.id.as_str(), "apply-endpoint" | "set-token" | "sync-relay"));
+        if !matches_pending {
+            return;
+        }
+        let id = self.id.clone();
+        if ok {
+            self.complete(&id, message, now);
+        } else {
+            self.fail(&id, message, now);
+        }
+    }
+
+    fn tick(&mut self, now: Instant) {
+        if self.busy && self.pending_rpc_req_id.is_some()
+            && now.saturating_duration_since(self.updated_at) >= Duration::from_millis(4500)
+        {
+            let id = self.id.clone();
+            self.fail(
+                &id,
+                "Cloud relay did not respond within 4.5s — verify host:port, UDP 41000, and STREAM_BOND_AUTH_TOKEN",
+                now,
+            );
+        } else if self.status == "completed"
+            && now.saturating_duration_since(self.updated_at) >= Duration::from_millis(4500)
+        {
+            self.dismiss();
+        }
+    }
+
+    fn to_feedback(&self) -> ActionFeedback {
+        ActionFeedback {
+            id: self.id.clone(),
+            status: self.status.clone(),
+            message: self.message.clone(),
+            busy: self.busy,
         }
     }
 }
@@ -176,10 +277,12 @@ pub async fn run_dataplane(
     let mut seq_counters: HashMap<u32, u64> = HashMap::new();
     let mut reset_epochs: HashMap<u32, u64> = HashMap::new();
     let mut remote_relay = RemoteRelayViewModel::default();
+    let mut action_tracker = ActionStateTracker::default();
     let mut relay_was_connected = false;
     let mut probe_seq: u64 = 1;
     let mut admin_req_seq: u64 = 1;
     let mut dante_bypassed_frames: u64 = 0;
+    let mut ui_tick_counter: u64 = 0;
 
     let (wan_rx_tx, mut wan_rx_rx) = mpsc::channel::<WanRxEvent>(4096);
     let (ingest_tx, mut ingest_rx) = mpsc::channel::<IngestFrame>(4096);
@@ -301,6 +404,8 @@ pub async fn run_dataplane(
         &mut wan_inbound_rates,
         &stream_stats,
         &remote_relay,
+        &action_tracker,
+        false,
         &capture_handle,
         dante_bypassed_frames,
         &detected_nics,
@@ -318,49 +423,73 @@ pub async fn run_dataplane(
                 }
             }
             Some(cmd) = cmd_rx.recv() => {
+                let cmd_now = Instant::now();
                 let endpoint_before = state.current_config().relay.endpoint.clone();
                 let auth_before = state.current_config().relay.auth_token.clone();
 
                 // Intercept remote Linux relay admin RPC commands and dispatch over UDP tunnel
-                let pending_admin_req: Option<RelayAdminRequest> = match &cmd {
+                let pending_admin_req: Option<(&'static str, String, RelayAdminRequest)> = match &cmd {
                     ControlCommand::RelayFetchStatus => {
                         admin_req_seq = admin_req_seq.wrapping_add(1);
-                        Some(RelayAdminRequest::GetStatus { req_id: admin_req_seq })
+                        Some((
+                            "sync-relay",
+                            "Syncing live status from cloud relay...".into(),
+                            RelayAdminRequest::GetStatus { req_id: admin_req_seq },
+                        ))
                     }
                     ControlCommand::RelayUpsertTarget { stream_id, name, protocol, remote_addr } => {
                         admin_req_seq = admin_req_seq.wrapping_add(1);
-                        Some(RelayAdminRequest::UpsertTarget {
-                            req_id: admin_req_seq,
-                            target: RelayTargetSpec {
-                                stream_id: *stream_id,
-                                name: name.clone(),
-                                protocol: protocol.clone(),
-                                remote_addr: remote_addr.clone(),
-                                reconnect_backoff_ms: 500,
+                        Some((
+                            "push-target",
+                            format!("Pushing target #{stream_id} ({remote_addr}) to cloud relay..."),
+                            RelayAdminRequest::UpsertTarget {
+                                req_id: admin_req_seq,
+                                target: RelayTargetSpec {
+                                    stream_id: *stream_id,
+                                    name: name.clone(),
+                                    protocol: protocol.clone(),
+                                    remote_addr: remote_addr.clone(),
+                                    reconnect_backoff_ms: 500,
+                                },
                             },
-                        })
+                        ))
                     }
                     ControlCommand::RelayRemoveTarget { stream_id } => {
                         admin_req_seq = admin_req_seq.wrapping_add(1);
-                        Some(RelayAdminRequest::RemoveTarget {
-                            req_id: admin_req_seq,
-                            stream_id: *stream_id,
-                        })
+                        Some((
+                            "remove-target",
+                            format!("Removing outbound target #{stream_id} on cloud relay..."),
+                            RelayAdminRequest::RemoveTarget {
+                                req_id: admin_req_seq,
+                                stream_id: *stream_id,
+                            },
+                        ))
                     }
                     ControlCommand::RelayUpdateReorder { max_window, max_jitter_delay_ms } => {
                         admin_req_seq = admin_req_seq.wrapping_add(1);
-                        Some(RelayAdminRequest::UpdateReorder {
-                            req_id: admin_req_seq,
-                            max_window: *max_window,
-                            max_jitter_delay_ms: *max_jitter_delay_ms,
-                        })
+                        Some((
+                            "update-reorder",
+                            format!("Updating relay reorder buffer ({max_window} pkts / {max_jitter_delay_ms} ms)..."),
+                            RelayAdminRequest::UpdateReorder {
+                                req_id: admin_req_seq,
+                                max_window: *max_window,
+                                max_jitter_delay_ms: *max_jitter_delay_ms,
+                            },
+                        ))
                     }
                     _ => None,
                 };
 
-                if let Some(req) = pending_admin_req {
+                if let Some((action_id, progress_msg, req)) = pending_admin_req {
+                    let req_id = match &req {
+                        RelayAdminRequest::GetStatus { req_id }
+                        | RelayAdminRequest::UpsertTarget { req_id, .. }
+                        | RelayAdminRequest::RemoveTarget { req_id, .. }
+                        | RelayAdminRequest::UpdateReorder { req_id, .. } => *req_id,
+                    };
                     let cfg = state.current_config();
                     if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                        action_tracker.begin(action_id, progress_msg, Some(req_id), cmd_now);
                         let broadcast_unsynced = matches!(req, RelayAdminRequest::GetStatus { .. }) && !remote_relay.synced;
                         send_admin_request(
                             &req,
@@ -372,6 +501,11 @@ pub async fn run_dataplane(
                             cfg.relay.auth_token.as_bytes(),
                         ).await;
                     } else {
+                        action_tracker.fail(
+                            action_id,
+                            format!("Could not resolve relay endpoint '{}'", cfg.relay.endpoint),
+                            cmd_now,
+                        );
                         push_event(&mut events, "warn", "Cannot reach cloud relay endpoint for remote config update");
                     }
                 } else {
@@ -392,11 +526,19 @@ pub async fn run_dataplane(
                         &mut running_procs,
                         &mut installed_apps,
                         &mut events,
+                        &mut action_tracker,
                     );
                 }
 
                 let cfg_after = state.current_config();
-                if cfg_after.relay.endpoint != endpoint_before || cfg_after.relay.auth_token != auth_before {
+                let endpoint_changed = cfg_after.relay.endpoint != endpoint_before;
+                let auth_changed = cfg_after.relay.auth_token != auth_before;
+                if endpoint_changed || auth_changed {
+                    let action_id = if auth_changed && !endpoint_changed {
+                        "set-token"
+                    } else {
+                        "apply-endpoint"
+                    };
                     cached_relay_addr = None;
                     pending_probes.clear();
                     relay_was_connected = false;
@@ -415,6 +557,16 @@ pub async fn run_dataplane(
                         ).await;
                         admin_req_seq = admin_req_seq.wrapping_add(1);
                         let req = RelayAdminRequest::GetStatus { req_id: admin_req_seq };
+                        action_tracker.begin(
+                            action_id,
+                            if action_id == "set-token" {
+                                format!("Authenticating with {}...", cfg_after.relay.endpoint)
+                            } else {
+                                format!("Connecting to {}...", cfg_after.relay.endpoint)
+                            },
+                            Some(admin_req_seq),
+                            Instant::now(),
+                        );
                         send_admin_request(
                             &req,
                             &policy,
@@ -424,6 +576,12 @@ pub async fn run_dataplane(
                             relay_addr,
                             cfg_after.relay.auth_token.as_bytes(),
                         ).await;
+                    } else {
+                        action_tracker.fail(
+                            action_id,
+                            format!("Saved, but could not resolve '{}'", cfg_after.relay.endpoint),
+                            Instant::now(),
+                        );
                     }
                 }
                 let next_interval = cfg_after.relay.probe_interval_ms.max(100);
@@ -449,6 +607,8 @@ pub async fn run_dataplane(
                     &mut wan_inbound_rates,
                     &stream_stats,
                     &remote_relay,
+                    &action_tracker,
+                    (ui_tick_counter / 2) % 2 == 1,
                     &capture_handle,
                     dante_bypassed_frames,
                     &detected_nics,
@@ -500,6 +660,8 @@ pub async fn run_dataplane(
                                     &mut wan_inbound_rates,
                                     &stream_stats,
                                     &remote_relay,
+                                    &action_tracker,
+                                    (ui_tick_counter / 2) % 2 == 1,
                                     &capture_handle,
                                     dante_bypassed_frames,
                                     &detected_nics,
@@ -536,6 +698,7 @@ pub async fn run_dataplane(
                     }
                     WanRxEvent::AdminResponse { response } => {
                         let RelayAdminResponse::Status {
+                            req_id,
                             ok,
                             message,
                             uptime_secs,
@@ -545,8 +708,9 @@ pub async fn run_dataplane(
                             max_jitter_delay_ms,
                             targets,
                             streams,
-                            ..
                         } = response;
+                        let now_resp = Instant::now();
+                        let target_count = targets.len();
                         let changed = remote_relay.config_revision != config_revision
                             || (!message.is_empty() && message != "OK");
                         remote_relay = RemoteRelayViewModel {
@@ -560,6 +724,15 @@ pub async fn run_dataplane(
                             targets,
                             streams,
                         };
+                        let feedback_msg = if message == "OK" || message.is_empty() {
+                            format!(
+                                "Cloud relay synced (Rev #{config_revision} · {target_count} target{})",
+                                if target_count == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            message.clone()
+                        };
+                        action_tracker.resolve_rpc(req_id, ok, feedback_msg, now_resp);
                         if changed && message != "OK" {
                             push_event(
                                 &mut events,
@@ -574,13 +747,15 @@ pub async fn run_dataplane(
                             &mut wan_inbound_rates,
                             &stream_stats,
                             &remote_relay,
+                            &action_tracker,
+                            (ui_tick_counter / 2) % 2 == 1,
                             &capture_handle,
                             dante_bypassed_frames,
                             &detected_nics,
                             &running_procs,
                             &mut installed_apps,
                             &events,
-                            Instant::now(),
+                            now_resp,
                         );
                     }
                 }
@@ -776,6 +951,9 @@ pub async fn run_dataplane(
                 );
             }
             _ = ui_tick.tick() => {
+                ui_tick_counter = ui_tick_counter.wrapping_add(1);
+                let tick_now = Instant::now();
+                action_tracker.tick(tick_now);
                 let cfg = state.current_config();
                 if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
                     drain_tx_queue(
@@ -804,13 +982,15 @@ pub async fn run_dataplane(
                     &mut wan_inbound_rates,
                     &stream_stats,
                     &remote_relay,
+                    &action_tracker,
+                    (ui_tick_counter / 2) % 2 == 1,
                     &capture_handle,
                     dante_bypassed_frames,
                     &detected_nics,
                     &running_procs,
                     &mut installed_apps,
                     &events,
-                    Instant::now(),
+                    tick_now,
                 );
             }
         }
@@ -879,6 +1059,7 @@ fn handle_control_command(
     running_procs: &mut RunningProcessSnapshot,
     installed_apps: &mut InstalledAppIndex,
     events: &mut VecDeque<EventLogEntry>,
+    action_tracker: &mut ActionStateTracker,
 ) {
     let now = Instant::now();
     let mut cfg = (*state.current_config()).clone();
@@ -887,11 +1068,9 @@ fn handle_control_command(
     match cmd {
         ControlCommand::ToggleAppTunnel { exe_name, tunneled } => {
             if is_dante_process(&exe_name, &cfg.exclusions) {
-                push_event(
-                    events,
-                    "warn",
-                    format!("Blocked tunnel toggle for '{exe_name}': Dante audio is strictly local LAN"),
-                );
+                let msg = format!("Blocked tunnel toggle for '{exe_name}': Dante audio is strictly local LAN");
+                action_tracker.fail("toggle-app", msg.clone(), now);
+                push_event(events, "warn", msg);
                 return;
             }
             if let Some(rule) = cfg
@@ -901,20 +1080,18 @@ fn handle_control_command(
             {
                 rule.tunneled = tunneled;
                 persist = true;
-                push_event(
-                    events,
-                    "info",
-                    format!(
-                        "{} ({}) -> {} live",
-                        rule.display_name,
-                        rule.exe_name,
-                        if tunneled {
-                            "Tier 1 Tunneled (Primary ISP)"
-                        } else {
-                            "Bypassed (Untouched Native Path)"
-                        }
-                    ),
+                let msg = format!(
+                    "{} ({}) -> {} live",
+                    rule.display_name,
+                    rule.exe_name,
+                    if tunneled {
+                        "Tier 1 Tunneled (Primary ISP)"
+                    } else {
+                        "Bypassed (Untouched Native Path)"
+                    }
                 );
+                action_tracker.complete("toggle-app", msg.clone(), now);
+                push_event(events, "info", msg);
             }
         }
         ControlCommand::AddAppRule {
@@ -925,14 +1102,13 @@ fn handle_control_command(
         } => {
             let trimmed = exe_name.trim();
             if trimmed.is_empty() {
+                action_tracker.fail("add-app", "Enter an executable filename (e.g. obs64.exe)", now);
                 return;
             }
             if is_dante_process(trimmed, &cfg.exclusions) {
-                push_event(
-                    events,
-                    "warn",
-                    format!("Refused to add '{trimmed}': Dante audio processes cannot be WAN-tunneled"),
-                );
+                let msg = format!("Refused to add '{trimmed}': Dante audio processes cannot be WAN-tunneled");
+                action_tracker.fail("add-app", msg.clone(), now);
+                push_event(events, "warn", msg);
                 return;
             }
             if let Some(existing) = cfg
@@ -959,11 +1135,9 @@ fn handle_control_command(
                 });
             }
             persist = true;
-            push_event(
-                events,
-                "ok",
-                format!("Added live per-process rule for '{trimmed}' (tunneled={tunneled})"),
-            );
+            let msg = format!("Added live per-process rule for '{trimmed}'");
+            action_tracker.complete("add-app", msg.clone(), now);
+            push_event(events, "ok", msg);
         }
         ControlCommand::RemoveAppRule { exe_name } => {
             let before = cfg.apps.len();
@@ -971,7 +1145,9 @@ fn handle_control_command(
                 .retain(|a| !a.exe_name.eq_ignore_ascii_case(&exe_name));
             if cfg.apps.len() != before {
                 persist = true;
-                push_event(events, "info", format!("Removed custom app rule '{exe_name}'"));
+                let msg = format!("Removed custom app rule '{exe_name}'");
+                action_tracker.complete("remove-app", msg.clone(), now);
+                push_event(events, "info", msg);
             }
         }
         ControlCommand::AddWanLink {
@@ -981,6 +1157,7 @@ fn handle_control_command(
         } => {
             let clean_name = name.trim();
             if clean_name.is_empty() {
+                action_tracker.fail("add-wan", "Enter a WAN link name before binding", now);
                 return;
             }
             let slug = slugify_id(clean_name);
@@ -1011,11 +1188,9 @@ fn handle_control_command(
             });
             policy.upsert_wan(&unique_id, true, now);
             persist = true;
-            push_event(
-                events,
-                "ok",
-                format!("Hot-added WAN connection '{clean_name}' without restarting streams"),
-            );
+            let msg = format!("Bound WAN channel '{clean_name}' live without restarting streams");
+            action_tracker.complete("add-wan", msg.clone(), now);
+            push_event(events, "ok", msg);
         }
         ControlCommand::RemoveWanLink { wan_id } => {
             if cfg.wans.iter().any(|w| w.id == wan_id) {
@@ -1041,6 +1216,7 @@ fn handle_control_command(
                 policy.update_config(cfg.to_policy_config(), now);
                 pending_probes.retain(|(id, _), _| id != &wan_id);
                 persist = true;
+                action_tracker.complete("remove-wan", format!("Removed WAN link '{wan_id}' live"), now);
             }
         }
         ControlCommand::ReorderWan { wan_id, move_up } => {
@@ -1056,11 +1232,9 @@ fn handle_control_command(
                         w.priority = (idx + 1) as u32;
                     }
                     persist = true;
-                    push_event(
-                        events,
-                        "info",
-                        format!("Reordered WAN priority for '{wan_id}' live"),
-                    );
+                    let msg = format!("Updated failover priority for '{wan_id}' live");
+                    action_tracker.complete("reorder-wan", msg.clone(), now);
+                    push_event(events, "info", msg);
                 }
             }
         }
@@ -1072,19 +1246,17 @@ fn handle_control_command(
                     pending_probes.retain(|(id, _), _| id != &wan_id);
                 }
                 persist = true;
-                push_event(
-                    events,
-                    if enabled { "ok" } else { "warn" },
-                    format!(
-                        "WAN '{}' {} live",
-                        w.name,
-                        if enabled { "enabled" } else { "disabled" }
-                    ),
+                let msg = format!(
+                    "WAN '{}' {} live",
+                    w.name,
+                    if enabled { "enabled" } else { "disabled" }
                 );
+                action_tracker.complete("toggle-wan", msg.clone(), now);
+                push_event(events, if enabled { "ok" } else { "warn" }, msg);
             }
         }
         ControlCommand::SetPrimaryWan { wan_id } => {
-            if cfg.wans.iter().any(|w| w.id == wan_id) {
+            if let Some(wan_name) = cfg.wans.iter().find(|w| w.id == wan_id).map(|w| w.name.clone()) {
                 if cfg.steering.secondary_wan.as_deref() == Some(wan_id.as_str()) {
                     cfg.steering.secondary_wan = cfg.steering.primary_wan.clone();
                 }
@@ -1092,10 +1264,11 @@ fn handle_control_command(
                 policy.set_primary_wan(cfg.steering.primary_wan.clone(), now);
                 policy.set_secondary_wan(cfg.steering.secondary_wan.clone(), now);
                 persist = true;
+                action_tracker.complete("set-primary", format!("Assigned '{wan_name}' as Primary WAN live"), now);
             }
         }
         ControlCommand::SetSecondaryWan { wan_id } => {
-            if cfg.wans.iter().any(|w| w.id == wan_id) {
+            if let Some(wan_name) = cfg.wans.iter().find(|w| w.id == wan_id).map(|w| w.name.clone()) {
                 if cfg.steering.primary_wan.as_deref() == Some(wan_id.as_str()) {
                     cfg.steering.primary_wan = cfg.steering.secondary_wan.clone();
                 }
@@ -1103,16 +1276,26 @@ fn handle_control_command(
                 policy.set_primary_wan(cfg.steering.primary_wan.clone(), now);
                 policy.set_secondary_wan(cfg.steering.secondary_wan.clone(), now);
                 persist = true;
+                action_tracker.complete("set-secondary", format!("Assigned '{wan_name}' as Secondary WAN live"), now);
             }
         }
         ControlCommand::SetSteeringMode { mode } => {
             cfg.steering.mode = mode;
             policy.set_mode(mode, now);
             persist = true;
+            let mode_label = match mode {
+                SteeringMode::PrimarySecondarySplit => "Primary + Secondary Split",
+                SteeringMode::FailoverOnly => "Failover Only",
+                SteeringMode::SelectiveBurstRedundancy => "Selective Burst Redundancy",
+            };
+            action_tracker.complete("steering-mode", format!("Steering mode switched to {mode_label} live"), now);
         }
         ControlCommand::UpdateRelayEndpoint { endpoint } => {
             let trimmed = endpoint.trim();
-            if !trimmed.is_empty() {
+            if trimmed.is_empty() {
+                action_tracker.fail("apply-endpoint", "Enter a valid relay host:port (e.g. relay.example.com:41000)", now);
+            } else {
+                let unchanged = cfg.relay.endpoint == trimmed;
                 cfg.relay.endpoint = trimmed.to_string();
                 persist = true;
                 push_event(
@@ -1120,35 +1303,38 @@ fn handle_control_command(
                     "info",
                     format!("Updated cloud relay endpoint live -> {trimmed}"),
                 );
+                if unchanged {
+                    action_tracker.complete("apply-endpoint", format!("Relay endpoint verified ({trimmed})"), now);
+                }
             }
         }
         ControlCommand::UpdateRelayAuthToken { auth_token } => {
-            cfg.relay.auth_token = auth_token.trim().to_string();
+            let trimmed = auth_token.trim().to_string();
+            let unchanged = cfg.relay.auth_token == trimmed;
+            cfg.relay.auth_token = trimmed;
             shared_auth_key.store(Arc::new(cfg.relay.auth_token.as_bytes().to_vec()));
             persist = true;
-            push_event(
-                events,
-                "ok",
-                if cfg.relay.auth_token.is_empty() {
-                    "Cleared relay pre-shared auth token live"
-                } else {
-                    "Updated relay pre-shared auth token live"
-                },
-            );
+            let msg = if cfg.relay.auth_token.is_empty() {
+                "Cleared relay pre-shared auth token live"
+            } else {
+                "Updated relay pre-shared auth token live"
+            };
+            push_event(events, "ok", msg);
+            if unchanged {
+                action_tracker.complete("set-token", msg, now);
+            }
         }
         ControlCommand::SetTransparentCapture { enabled } => {
             cfg.capture.transparent_enabled = enabled;
             capture_handle.set_transparent_desired(enabled);
             persist = true;
-            push_event(
-                events,
-                if enabled { "ok" } else { "info" },
-                if enabled {
-                    "Enabled fail-open WinDivert transparent per-process capture live"
-                } else {
-                    "Disabled transparent capture live (fail-open proxy & direct ingests active)"
-                },
-            );
+            let msg = if enabled {
+                "Enabled fail-open WinDivert transparent per-process capture live"
+            } else {
+                "Switched to fail-open Proxy + Direct Ingest capture live"
+            };
+            action_tracker.complete("toggle-capture", msg, now);
+            push_event(events, if enabled { "ok" } else { "info" }, msg);
         }
         ControlCommand::UpdatePolicyThresholds {
             loss_failover_pct,
@@ -1168,17 +1354,15 @@ fn handle_control_command(
                 ..QueueConfig::default()
             });
             persist = true;
-            push_event(
-                events,
-                "ok",
-                format!(
-                    "Applied failover policy live (loss {:.1}%, RTT {:.0} ms, hysteresis {}s, Tier 2 cap {} kbps)",
-                    cfg.steering.loss_failover_pct,
-                    cfg.steering.rtt_failover_ms,
-                    cfg.steering.recovery_stability_secs,
-                    cfg.steering.tier2_max_kbps
-                ),
+            let msg = format!(
+                "Applied failover policy live (loss {:.1}%, RTT {:.0} ms, hold {}s, Tier 2 cap {} kbps)",
+                cfg.steering.loss_failover_pct,
+                cfg.steering.rtt_failover_ms,
+                cfg.steering.recovery_stability_secs,
+                cfg.steering.tier2_max_kbps
             );
+            action_tracker.complete("apply-policy", msg.clone(), now);
+            push_event(events, "ok", msg);
         }
         ControlCommand::RefreshInterfaces => {
             *detected_nics = enumerate_interfaces(&cfg.exclusions);
@@ -1192,20 +1376,16 @@ fn handle_control_command(
                 shared_auth_key,
                 pending_probes,
             );
-            push_event(
-                events,
-                "info",
-                format!("Refreshed network adapters ({} IPv4 NICs found)", detected_nics.len()),
-            );
+            let msg = format!("Scanned network adapters ({} IPv4 NICs detected)", detected_nics.len());
+            action_tracker.complete("refresh-nics", msg.clone(), now);
+            push_event(events, "info", msg);
         }
         ControlCommand::RefreshProcesses => {
             *running_procs = scan_running_processes();
             *installed_apps = InstalledAppIndex::scan();
-            push_event(
-                events,
-                "info",
-                "Refreshed live running Windows processes and installed app icon paths",
-            );
+            let msg = "Refreshed running Windows processes & application icons".to_string();
+            action_tracker.complete("refresh-procs", msg.clone(), now);
+            push_event(events, "info", msg);
         }
         ControlCommand::ScanInstalledApps => {
             *running_procs = scan_running_processes();
@@ -1224,32 +1404,34 @@ fn handle_control_command(
             }
             if !added_names.is_empty() {
                 persist = true;
-                push_event(
-                    events,
-                    "ok",
-                    format!(
-                        "Scan added {} installed broadcast app(s): {}",
-                        added_names.len(),
-                        added_names.join(", ")
-                    ),
+                let msg = format!(
+                    "Found {} new broadcast app(s): {}",
+                    added_names.len(),
+                    added_names.join(", ")
                 );
+                action_tracker.complete("scan-apps", msg.clone(), now);
+                push_event(events, "ok", msg);
             } else if cfg.apps.is_empty() {
-                push_event(
-                    events,
-                    "info",
-                    "Scan complete — no supported broadcast apps found on this system (use Add Application for custom tools)",
-                );
+                let msg = "Scan complete — no supported broadcast apps found (use Add Application for custom tools)".to_string();
+                action_tracker.complete("scan-apps", msg.clone(), now);
+                push_event(events, "info", msg);
             } else {
-                push_event(
-                    events,
-                    "info",
-                    "Scan complete — all detected broadcast apps are already in your list",
+                let msg = format!(
+                    "Scan complete — all {} detected broadcast app(s) are up to date",
+                    cfg.apps.len()
                 );
+                action_tracker.complete("scan-apps", msg.clone(), now);
+                push_event(events, "info", msg);
             }
         }
         ControlCommand::ClearEvents => {
             events.clear();
             push_event(events, "info", "Telemetry log cleared");
+            action_tracker.complete("clear-events", "Event log cleared", now);
+        }
+        ControlCommand::DismissActionFeedback => {
+            action_tracker.dismiss();
+            return;
         }
         ControlCommand::ApplyConfigFromDisk(disk_cfg) => {
             let old_ids: Vec<String> = cfg.wans.iter().map(|w| w.id.clone()).collect();
@@ -1283,14 +1465,12 @@ fn handle_control_command(
                 pending_probes,
             );
             reconcile_ingest_listeners(&cfg.ingests, ingest_pool, ingest_tx);
-            push_event(
-                events,
-                "ok",
-                format!(
-                    "Hot-reloaded win-agent.toml (rev #{}) without restarting streams",
-                    state.revision()
-                ),
+            let msg = format!(
+                "Hot-reloaded win-agent.toml (rev #{}) without restarting streams",
+                state.revision()
             );
+            action_tracker.complete("disk-reload", msg.clone(), now);
+            push_event(events, "ok", msg);
             return;
         }
         ControlCommand::RelayFetchStatus
@@ -1795,6 +1975,8 @@ fn publish_ui_snapshot(
     wan_inbound_rates: &mut HashMap<String, WanInboundRate>,
     stream_stats: &HashMap<u32, StreamRuntimeStats>,
     remote_relay: &RemoteRelayViewModel,
+    action_tracker: &ActionStateTracker,
+    busy_sweep: bool,
     capture_handle: &CaptureEngineHandle,
     dante_bypassed_frames: u64,
     detected_nics: &[DetectedInterface],
@@ -1960,10 +2142,26 @@ fn publish_ui_snapshot(
 
     let dante_excluded_interfaces = detected_nics.iter().filter(|n| n.is_dante_excluded).count();
 
+    let relay_state = if any_relay_ack {
+        "connected".to_string()
+    } else if action_tracker.busy
+        && matches!(
+            action_tracker.id.as_str(),
+            "apply-endpoint" | "set-token" | "sync-relay"
+        )
+    {
+        "connecting".to_string()
+    } else {
+        "offline".to_string()
+    };
+
     state.publish_snapshot(LiveSnapshot {
         relay_endpoint: cfg.relay.endpoint.clone(),
         relay_auth_configured: !cfg.relay.auth_token.is_empty(),
         relay_connected: any_relay_ack,
+        relay_state,
+        action_feedback: action_tracker.to_feedback(),
+        busy_sweep,
         system_status_label,
         system_status_tone,
         steering_mode: cfg.steering.mode,

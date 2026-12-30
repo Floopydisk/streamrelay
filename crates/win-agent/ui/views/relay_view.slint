@@ -53,8 +53,12 @@ export component RelayView inherits VerticalLayout {
                     show-dot: true;
                     label: AppData.remote-relay-synced
                         ? "Synced · Rev #\{AppData.remote-relay-rev} · \{AppData.remote-relay-uptime}"
+                        : AppData.relay-state == "connecting"
+                        ? "Handshaking with Relay..."
                         : "Awaiting Relay Sync";
-                    tone: AppData.remote-relay-synced ? "ok" : "warn";
+                    tone: AppData.remote-relay-synced ? "ok"
+                        : AppData.relay-state == "connecting" ? "info"
+                        : "warn";
                 }
             }
 
@@ -64,7 +68,180 @@ export component RelayView inherits VerticalLayout {
                     has-icon: true;
                     icon: @image-url("../icons/refresh.svg");
                     label: "Sync Relay";
+                    busy: AppData.action-busy && AppData.action-id == "sync-relay";
+                    busy-label: "Syncing...";
+                    completed: AppData.action-status == "completed" && AppData.action-id == "sync-relay";
+                    completed-label: "Synced";
+                    failed: AppData.action-status == "error" && AppData.action-id == "sync-relay";
+                    sweep: AppData.busy-sweep;
                     clicked => { Logic.relay-fetch-status(); }
+                }
+            }
+        }
+    }
+
+    // Visual Connection Readiness Pipeline (Endpoint -> Auth -> UDP Tunnel -> Synced)
+    FluentCard {
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 10px;
+            alignment: space-between;
+
+            // Step 1: Endpoint
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: AppData.relay-endpoint != "" ? Theme.success-bg : Theme.neutral-bg;
+                        border-width: 1px;
+                        border-color: AppData.relay-endpoint != "" ? Theme.success-border : Theme.neutral-border;
+                        Text {
+                            text: "1";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: AppData.relay-endpoint != "" ? Theme.success-fg : Theme.text-secondary;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 1px;
+                    Text { text: "Endpoint"; font-size: 11px; font-weight: 600; color: Theme.text-primary; }
+                    Text { text: AppData.relay-endpoint; font-size: 11px; color: Theme.text-secondary; overflow: elide; }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle { width: 20px; height: 2px; background: AppData.relay-endpoint != "" ? Theme.success-border : Theme.divider; }
+            }
+
+            // Step 2: Pre-Shared Auth
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: AppData.relay-auth-configured ? Theme.success-bg : Theme.caution-bg;
+                        border-width: 1px;
+                        border-color: AppData.relay-auth-configured ? Theme.success-border : Theme.caution-border;
+                        Text {
+                            text: "2";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: AppData.relay-auth-configured ? Theme.success-fg : Theme.caution-fg;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 1px;
+                    Text { text: "Auth Token"; font-size: 11px; font-weight: 600; color: Theme.text-primary; }
+                    Text {
+                        text: AppData.relay-auth-configured ? "Configured" : "Unset (optional)";
+                        font-size: 11px;
+                        color: AppData.relay-auth-configured ? Theme.success-fg : Theme.caution-fg;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle { width: 20px; height: 2px; background: AppData.relay-connected ? Theme.success-border : Theme.divider; }
+            }
+
+            // Step 3: UDP Tunnel
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: AppData.relay-connected ? Theme.success-bg
+                            : AppData.relay-state == "connecting" ? Theme.info-bg
+                            : Theme.critical-bg;
+                        border-width: 1px;
+                        border-color: AppData.relay-connected ? Theme.success-border
+                            : AppData.relay-state == "connecting" ? Theme.info-border
+                            : Theme.critical-border;
+                        Text {
+                            text: "3";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: AppData.relay-connected ? Theme.success-fg
+                                : AppData.relay-state == "connecting" ? Theme.info-fg
+                                : Theme.critical-fg;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 1px;
+                    Text { text: "UDP Tunnel"; font-size: 11px; font-weight: 600; color: Theme.text-primary; }
+                    Text {
+                        text: AppData.relay-connected ? "Reachable"
+                            : AppData.relay-state == "connecting" ? "Probing..."
+                            : "Offline";
+                        font-size: 11px;
+                        color: AppData.relay-connected ? Theme.success-fg
+                            : AppData.relay-state == "connecting" ? Theme.info-fg
+                            : Theme.critical-fg;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle { width: 20px; height: 2px; background: AppData.remote-relay-synced ? Theme.success-border : Theme.divider; }
+            }
+
+            // Step 4: Live RPC Sync
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: AppData.remote-relay-synced ? Theme.success-bg : Theme.neutral-bg;
+                        border-width: 1px;
+                        border-color: AppData.remote-relay-synced ? Theme.success-border : Theme.neutral-border;
+                        Text {
+                            text: "4";
+                            font-size: 11px;
+                            font-weight: 600;
+                            color: AppData.remote-relay-synced ? Theme.success-fg : Theme.text-secondary;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 1px;
+                    Text { text: "Admin RPC"; font-size: 11px; font-weight: 600; color: Theme.text-primary; }
+                    Text {
+                        text: AppData.remote-relay-synced
+                            ? "Rev #\{AppData.remote-relay-rev} · \{AppData.remote-targets.length} targets"
+                            : "Waiting for sync";
+                        font-size: 11px;
+                        color: AppData.remote-relay-synced ? Theme.success-fg : Theme.text-secondary;
+                    }
                 }
             }
         }
@@ -79,6 +256,10 @@ export component RelayView inherits VerticalLayout {
             FluentSectionHeader {
                 title: "Relay Endpoint & Authentication";
                 subtitle: "Updates apply live without dropping active broadcast streams (Config Rev #\{AppData.config-revision}).";
+                if root.relay-draft != AppData.relay-endpoint : FluentBadge {
+                    label: "Unsaved Endpoint";
+                    tone: "warn";
+                }
             }
 
             HorizontalLayout {
@@ -98,6 +279,12 @@ export component RelayView inherits VerticalLayout {
                     FluentButton {
                         variant: "accent";
                         label: "Apply Live";
+                        busy: AppData.action-busy && AppData.action-id == "apply-endpoint";
+                        busy-label: "Connecting...";
+                        completed: AppData.action-status == "completed" && AppData.action-id == "apply-endpoint";
+                        completed-label: "Connected";
+                        failed: AppData.action-status == "error" && AppData.action-id == "apply-endpoint";
+                        sweep: AppData.busy-sweep;
                         clicked => { Logic.update-relay-endpoint(root.relay-draft); }
                     }
                 }
@@ -114,7 +301,7 @@ export component RelayView inherits VerticalLayout {
                         text <=> root.relay-auth-draft;
                         placeholder: AppData.relay-auth-configured
                             ? "Token configured — enter new token to replace"
-                            : "Optional pre-shared token matching linux-relay.toml";
+                            : "Matches STREAM_BOND_AUTH_TOKEN env var or linux-relay.toml";
                         accepted(val) => {
                             Logic.update-relay-auth-token(val);
                             root.relay-auth-draft = "";
@@ -125,12 +312,25 @@ export component RelayView inherits VerticalLayout {
                     alignment: end;
                     FluentButton {
                         label: "Set Token";
+                        busy: AppData.action-busy && AppData.action-id == "set-token";
+                        busy-label: "Authenticating...";
+                        completed: AppData.action-status == "completed" && AppData.action-id == "set-token";
+                        completed-label: "Token Verified";
+                        failed: AppData.action-status == "error" && AppData.action-id == "set-token";
+                        sweep: AppData.busy-sweep;
                         clicked => {
                             Logic.update-relay-auth-token(root.relay-auth-draft);
                             root.relay-auth-draft = "";
                         }
                     }
                 }
+            }
+
+            Text {
+                text: "Container tip: Set STREAM_BOND_AUTH_TOKEN=<your-secret> (or STREAM_BOND_AUTH_TOKEN=auto to print a generated token in container logs) — no shell or file mount required.";
+                font-size: 11px;
+                color: Theme.text-tertiary;
+                wrap: word-wrap;
             }
         }
     }
@@ -226,6 +426,12 @@ export component RelayView inherits VerticalLayout {
                                 variant: "accent";
                                 label: "Push Target Live";
                                 enabled: root.castr-addr-draft != "";
+                                busy: AppData.action-busy && AppData.action-id == "push-target";
+                                busy-label: "Pushing...";
+                                completed: AppData.action-status == "completed" && AppData.action-id == "push-target";
+                                completed-label: "Pushed Live";
+                                failed: AppData.action-status == "error" && AppData.action-id == "push-target";
+                                sweep: AppData.busy-sweep;
                                 clicked => {
                                     if root.castr-addr-draft != "" {
                                         Logic.relay-upsert-target(
@@ -307,6 +513,9 @@ export component RelayView inherits VerticalLayout {
                                     compact: true;
                                     variant: "danger";
                                     label: "Remove";
+                                    busy: AppData.action-busy && AppData.action-id == "remove-target";
+                                    busy-label: "Removing...";
+                                    sweep: AppData.busy-sweep;
                                     clicked => { Logic.relay-remove-target(rt.stream-id); }
                                 }
                             }

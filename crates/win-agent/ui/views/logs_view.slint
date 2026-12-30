@@ -42,6 +42,11 @@ export component LogsView inherits VerticalLayout {
                 has-icon: true;
                 icon: @image-url("../icons/trash.svg");
                 label: "Clear Log";
+                busy: AppData.action-busy && AppData.action-id == "clear-events";
+                busy-label: "Clearing...";
+                completed: AppData.action-status == "completed" && AppData.action-id == "clear-events";
+                completed-label: "Cleared";
+                sweep: AppData.busy-sweep;
                 clicked => { Logic.clear-events(); }
             }
         }

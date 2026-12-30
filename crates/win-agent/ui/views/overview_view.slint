@@ -92,9 +92,167 @@ export component OverviewView inherits VerticalLayout {
                     has-icon: true;
                     icon: @image-url("../icons/refresh.svg");
                     label: "Refresh";
+                    busy: AppData.action-busy && (AppData.action-id == "refresh-nics" || AppData.action-id == "refresh-procs");
+                    busy-label: "Refreshing...";
+                    completed: AppData.action-status == "completed" && (AppData.action-id == "refresh-nics" || AppData.action-id == "refresh-procs");
+                    completed-label: "Refreshed";
+                    sweep: AppData.busy-sweep;
                     clicked => {
                         Logic.refresh-interfaces();
                         Logic.refresh-processes();
+                    }
+                }
+            }
+        }
+    }
+
+    // Live 3-Stage Broadcast Routing Flow Strip (interactive navigation + live path state)
+    FluentCard {
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 11px;
+            padding-bottom: 11px;
+            spacing: 10px;
+            alignment: space-between;
+
+            // Stage 1: Broadcast Applications
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: Theme.radius-control;
+                background: st1-ta.has-hover ? Theme.subtle-hover : transparent;
+                animate background { duration: 100ms; easing: ease-out; }
+                st1-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.navigate("apps"); }
+                }
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../icons/nav-apps.svg");
+                            width: 16px;
+                            height: 16px;
+                            colorize: Theme.accent;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 1px;
+                        Text { text: "1. Broadcast Apps"; font-size: 11px; color: Theme.text-tertiary; }
+                        Text {
+                            text: "\{AppData.apps.length} configured · \{AppData.capture-transparent-active ? \"WinDivert\" : \"Proxy\"}";
+                            font-size: Theme.font-caption;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("../icons/chevron-right.svg");
+                    width: 14px;
+                    height: 14px;
+                    colorize: Theme.text-tertiary;
+                }
+            }
+
+            // Stage 2: Active Dual-ISP Steering
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: Theme.radius-control;
+                background: st2-ta.has-hover ? Theme.subtle-hover : transparent;
+                animate background { duration: 100ms; easing: ease-out; }
+                st2-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.navigate("wans"); }
+                }
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../icons/signal.svg");
+                            width: 16px;
+                            height: 16px;
+                            colorize: AppData.in-failover ? Theme.caution-fg : Theme.success-fg;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 1px;
+                        Text { text: "2. Tier 1 Path"; font-size: 11px; color: Theme.text-tertiary; }
+                        Text {
+                            text: "\{AppData.active-tier1-label} · \{AppData.total-bitrate-text}";
+                            font-size: Theme.font-caption;
+                            font-weight: 600;
+                            color: AppData.in-failover ? Theme.caution-fg : Theme.text-primary;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("../icons/chevron-right.svg");
+                    width: 14px;
+                    height: 14px;
+                    colorize: Theme.text-tertiary;
+                }
+            }
+
+            // Stage 3: Cloud Relay & Castr Forwarder
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: Theme.radius-control;
+                background: st3-ta.has-hover ? Theme.subtle-hover : transparent;
+                animate background { duration: 100ms; easing: ease-out; }
+                st3-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.navigate("relay"); }
+                }
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../icons/cloud.svg");
+                            width: 16px;
+                            height: 16px;
+                            colorize: AppData.relay-connected ? Theme.success-fg
+                                : AppData.relay-state == "connecting" ? Theme.info-fg
+                                : Theme.critical-fg;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 1px;
+                        Text { text: "3. Cloud Relay"; font-size: 11px; color: Theme.text-tertiary; }
+                        Text {
+                            text: AppData.remote-relay-synced
+                                ? "Synced · \{AppData.remote-targets.length} targets"
+                                : AppData.relay-connected
+                                ? "Connected · Syncing"
+                                : AppData.relay-state == "connecting"
+                                ? "Connecting..."
+                                : "Offline";
+                            font-size: Theme.font-caption;
+                            font-weight: 600;
+                            color: AppData.relay-connected ? Theme.success-fg
+                                : AppData.relay-state == "connecting" ? Theme.info-fg
+                                : Theme.critical-fg;
+                            overflow: elide;
+                        }
                     }
                 }
             }
@@ -134,6 +292,8 @@ export component OverviewView inherits VerticalLayout {
             has-icon: true;
             icon: @image-url("../icons/signal.svg");
             icon-color: AppData.in-failover ? Theme.caution-fg : Theme.success-fg;
+            show-accent: true;
+            accent-color: AppData.in-failover ? Theme.caution-fg : Theme.success-fg;
         }
 
         FluentKpiTile {
@@ -143,16 +303,28 @@ export component OverviewView inherits VerticalLayout {
             has-icon: true;
             icon: @image-url("../icons/activity.svg");
             icon-color: Theme.accent;
+            show-accent: true;
+            accent-color: Theme.accent;
         }
 
         FluentKpiTile {
             label: "Cloud Relay";
-            value: AppData.relay-connected ? "Connected" : "Offline";
+            value: AppData.relay-connected ? "Connected"
+                : AppData.relay-state == "connecting" ? "Connecting..."
+                : "Offline";
             sublabel: AppData.relay-endpoint;
-            value-color: AppData.relay-connected ? Theme.success-fg : Theme.critical-fg;
+            value-color: AppData.relay-connected ? Theme.success-fg
+                : AppData.relay-state == "connecting" ? Theme.info-fg
+                : Theme.critical-fg;
             has-icon: true;
             icon: @image-url("../icons/cloud.svg");
-            icon-color: AppData.relay-connected ? Theme.success-fg : Theme.critical-fg;
+            icon-color: AppData.relay-connected ? Theme.success-fg
+                : AppData.relay-state == "connecting" ? Theme.info-fg
+                : Theme.critical-fg;
+            show-accent: true;
+            accent-color: AppData.relay-connected ? Theme.success-fg
+                : AppData.relay-state == "connecting" ? Theme.info-fg
+                : Theme.critical-fg;
         }
 
         FluentKpiTile {
@@ -163,6 +335,8 @@ export component OverviewView inherits VerticalLayout {
             has-icon: true;
             icon: @image-url("../icons/shield.svg");
             icon-color: Theme.success-fg;
+            show-accent: true;
+            accent-color: Theme.success-fg;
         }
     }
 
@@ -338,6 +512,11 @@ export component OverviewView inherits VerticalLayout {
                                 compact: true;
                                 variant: "accent";
                                 label: "Scan Installed Apps";
+                                busy: AppData.action-busy && AppData.action-id == "scan-apps";
+                                busy-label: "Scanning...";
+                                completed: AppData.action-status == "completed" && AppData.action-id == "scan-apps";
+                                completed-label: "Scan Complete";
+                                sweep: AppData.busy-sweep;
                                 clicked => { Logic.scan-installed-apps(); }
                             }
                             FluentButton {
@@ -598,6 +777,11 @@ export component OverviewView inherits VerticalLayout {
                             compact: true;
                             variant: "accent";
                             label: "Scan Installed Apps";
+                            busy: AppData.action-busy && AppData.action-id == "scan-apps";
+                            busy-label: "Scanning...";
+                            completed: AppData.action-status == "completed" && AppData.action-id == "scan-apps";
+                            completed-label: "Scan Complete";
+                            sweep: AppData.busy-sweep;
                             clicked => { Logic.scan-installed-apps(); }
                         }
                         FluentButton {

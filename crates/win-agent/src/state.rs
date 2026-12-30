@@ -329,6 +329,7 @@ pub enum ControlCommand {
     RefreshProcesses,
     ScanInstalledApps,
     ClearEvents,
+    DismissActionFeedback,
     ApplyConfigFromDisk(AgentConfig),
 }
 
@@ -434,11 +435,33 @@ impl EventLogEntry {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ActionFeedback {
+    pub id: String,
+    pub status: String, // "idle" | "in-progress" | "completed" | "error"
+    pub message: String,
+    pub busy: bool,
+}
+
+impl Default for ActionFeedback {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            status: "idle".into(),
+            message: String::new(),
+            busy: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LiveSnapshot {
     pub relay_endpoint: String,
     pub relay_auth_configured: bool,
     pub relay_connected: bool,
+    pub relay_state: String, // "connected" | "connecting" | "offline"
+    pub action_feedback: ActionFeedback,
+    pub busy_sweep: bool,
     pub system_status_label: String,
     pub system_status_tone: String,
     pub steering_mode: SteeringMode,

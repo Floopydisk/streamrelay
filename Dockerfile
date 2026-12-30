@@ -46,7 +46,16 @@ LABEL org.opencontainers.image.title="stream-bond-relay" \
       org.opencontainers.image.licenses="MIT"
 
 COPY --from=builder /app/target/release/stream-bond-relay /usr/local/bin/stream-bond-relay
-COPY config/linux-relay.toml /etc/streambond/linux-relay.toml
+COPY --chown=nonroot:nonroot config/linux-relay.toml /etc/streambond/linux-relay.toml
+
+# Configure via environment variables without shell or filesystem access:
+#   STREAM_BOND_AUTH_TOKEN="<your-secret>"  (or "auto" to generate & print on startup)
+#   STREAM_BOND_BIND_ADDR="0.0.0.0:41000"
+#   STREAM_BOND_MAX_WINDOW="2048"
+#   STREAM_BOND_MAX_JITTER_MS="60"
+ENV STREAM_BOND_CONFIG="/etc/streambond/linux-relay.toml" \
+    STREAM_BOND_BIND_ADDR="0.0.0.0:41000" \
+    STREAM_BOND_AUTH_TOKEN=""
 
 EXPOSE 41000/udp
 

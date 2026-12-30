@@ -4,6 +4,7 @@ import { Palette } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { AppData, Logic } from "../types.slint";
 import {
+    FluentBadge,
     FluentButton,
     FluentCard,
     FluentSectionHeader,
@@ -42,6 +43,14 @@ export component SettingsView inherits VerticalLayout {
     FluentSectionHeader {
         title: "Failover & Anti-Flapping Policy";
         subtitle: "Thresholds apply immediately to the live steering engine and persist to win-agent.toml.";
+        if root.loss-draft != AppData.policy-loss-failover
+            || root.rtt-draft != AppData.policy-rtt-failover
+            || root.missed-draft != AppData.policy-missed-down
+            || root.recovery-draft != AppData.policy-recovery-secs
+            || root.tier2-cap-draft != AppData.policy-tier2-kbps : FluentBadge {
+            label: "Unsaved Changes";
+            tone: "warn";
+        }
     }
 
     FluentCard {
@@ -99,6 +108,12 @@ export component SettingsView inherits VerticalLayout {
                 FluentButton {
                     variant: "accent";
                     label: "Apply Policy";
+                    busy: AppData.action-busy && AppData.action-id == "apply-policy";
+                    busy-label: "Applying...";
+                    completed: AppData.action-status == "completed" && AppData.action-id == "apply-policy";
+                    completed-label: "Policy Applied";
+                    failed: AppData.action-status == "error" && AppData.action-id == "apply-policy";
+                    sweep: AppData.busy-sweep;
                     clicked => {
                         Logic.update-policy-thresholds(
                             root.loss-draft,
@@ -117,6 +132,11 @@ export component SettingsView inherits VerticalLayout {
     FluentSectionHeader {
         title: "Cloud Relay Reorder Buffer";
         subtitle: "Tune jitter absorption and packet reassembly window on the remote Linux relay.";
+        if root.reorder-win-draft != AppData.remote-relay-window
+            || root.reorder-jitter-draft != AppData.remote-relay-jitter-ms : FluentBadge {
+            label: "Unsaved Buffer";
+            tone: "warn";
+        }
     }
 
     FluentCard {
@@ -148,6 +168,12 @@ export component SettingsView inherits VerticalLayout {
                 alignment: end;
                 FluentButton {
                     label: "Update Relay Buffer";
+                    busy: AppData.action-busy && AppData.action-id == "update-reorder";
+                    busy-label: "Updating...";
+                    completed: AppData.action-status == "completed" && AppData.action-id == "update-reorder";
+                    completed-label: "Buffer Updated";
+                    failed: AppData.action-status == "error" && AppData.action-id == "update-reorder";
+                    sweep: AppData.busy-sweep;
                     clicked => {
                         Logic.relay-update-reorder(root.reorder-win-draft, root.reorder-jitter-draft);
                     }
