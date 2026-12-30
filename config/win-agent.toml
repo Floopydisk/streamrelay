@@ -4,8 +4,19 @@
 [relay]
 # Public IP/hostname and UDP port of the Amazon Linux / OCI cloud relay
 endpoint = "127.0.0.1:41000"
+# Optional pre-shared auth token (must match [ingress].auth_token on the Linux cloud relay)
+auth_token = ""
 probe_interval_ms = 500
 probe_timeout_ms = 1200
+
+[capture]
+# Always-on fail-open per-process local proxy (SOCKS5 + HTTP CONNECT) with Win32 PID verification.
+# Only apps toggled ON in the Broadcast App Patchbay are pinned to the Primary ISP; all other apps pass untouched.
+proxy_listen_addr = "127.0.0.1:10808"
+# Optional fail-open transparent per-process capture via WinDivert.dll (auto-closes on exit/crash; zero brick risk).
+# Requires WinDivert.dll + WinDivert64.sys beside stream-bond-agent.exe (or in System32) and Administrator privileges.
+transparent_enabled = false
+windivert_dll_path = ""
 
 [steering]
 # Options: "primary_secondary_split" (default), "failover_only", "selective_burst_redundancy"

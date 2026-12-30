@@ -24,11 +24,22 @@ sudo systemctl restart stream-bond-relay.service
 journalctl -u stream-bond-relay.service -f
 ```
 
-### 2. Run the Windows Agent & Slint Console
+### 2. Build & Install the Windows Agent (Single-EXE Standalone Installer)
+Build a self-contained, zero-dependency Windows x64 installer (`dist\StreamBond-Setup-0.1.0-x64.exe`) linked with static CRT (`+crt-static`, no VC++ Redistributable required):
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy\windows\build-installer.ps1
+```
+Copy `dist\StreamBond-Setup-0.1.0-x64.exe` to your target Windows workstation (e.g., Alienware Aurora R16) and double-click to run the Stream.Bond Setup wizard — or install silently:
+```powershell
+.\StreamBond-Setup-0.1.0-x64.exe --silent
+```
+The installer installs `stream-bond-agent.exe` to `%LOCALAPPDATA%\Programs\StreamBond`, seeds a writable config at `%APPDATA%\StreamBond\win-agent.toml` (preserving existing config on upgrades), creates Desktop & Start Menu shortcuts, and registers an uninstaller in Windows Installed Apps.
+
+To run directly from source during development:
 ```powershell
 cargo run --release -p win-agent -- --config config/win-agent.toml
 ```
-All changes made in the Slint UI or saved directly to `config/win-agent.toml` (adding/removing/enabling WAN links, changing Primary/Secondary ISP assignments, toggling per-app tunneling, or switching between Split / Failover / Burst steering modes) apply **live without restarting** the agent or interrupting active streams.
+All changes made in the Slint UI or saved directly to `win-agent.toml` (adding/removing/enabling WAN links, changing Primary/Secondary ISP assignments, toggling per-app tunneling, or switching between Split / Failover / Burst steering modes) apply **live without restarting** the agent or interrupting active streams.
 
 ### 3. Preview the Slint UI Standalone
 ```powershell

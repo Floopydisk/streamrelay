@@ -5,12 +5,19 @@ members = [
     "crates/steering",
     "crates/win-agent",
     "crates/linux-relay",
+    "crates/win-installer",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
+codegen-units = 1
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -19,9 +26,12 @@ bytes = "1.12"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive"] }
 crc32fast = "1.5"
+flate2 = "1.1"
 if-addrs = "0.15"
+libloading = "0.8"
 notify = "8.2"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 slint = "1.19.1"
 slint-build = "1.19.1"
 socket2 = "0.6"
@@ -33,6 +43,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",

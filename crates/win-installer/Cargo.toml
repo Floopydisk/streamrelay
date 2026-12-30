@@ -1,0 +1,21 @@
+[package]
+name = "win-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stream-bond-setup"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+slint.workspace = true
+
+[build-dependencies]
+crc32fast.workspace = true
+flate2.workspace = true
+slint-build.workspace = true

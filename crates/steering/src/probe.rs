@@ -160,6 +160,9 @@ impl ProbeTracker {
         if self.consecutive_missed >= missed_probes_down {
             return LinkHealthState::Down;
         }
+        if self.probes_acked == 0 && self.probes_sent >= u64::from(missed_probes_down) {
+            return LinkHealthState::Down;
+        }
         let loss = self.loss_pct();
         let rtt = self.rtt_ms();
         if loss >= loss_failover_pct || rtt >= rtt_failover_ms || self.consecutive_missed > 0 {
@@ -171,6 +174,9 @@ impl ProbeTracker {
     /// Returns a 0..=100 composite link score where 100 is ideal.
     pub fn quality_score(&self) -> f64 {
         if !self.enabled {
+            return 0.0;
+        }
+        if self.probes_acked == 0 && self.probes_sent > 0 {
             return 0.0;
         }
         let loss_penalty = self.loss_pct() * 6.0;
@@ -250,5 +256,15 @@ mod tests {
         tracker.record_probe_timeout();
         tracker.record_probe_timeout();
         assert_eq!(tracker.evaluate_health(4.0, 180.0, 3), LinkHealthState::Down);
+    }
+
+    #[test]
+    fn unacknowledged_link_is_marked_down_after_threshold() {
+        let mut tracker = ProbeTracker::new("dead-nic", true);
+        for _ in 0..3 {
+            tracker.record_probe_sent();
+        }
+        assert_eq!(tracker.evaluate_health(4.0, 180.0, 3), LinkHealthState::Down);
+        assert_eq!(tracker.quality_score(), 0.0);
     }
 }

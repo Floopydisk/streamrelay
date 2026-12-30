@@ -3,6 +3,9 @@
 [ingress]
 # UDP listener receiving multi-path framed packets from Windows WAN links
 bind_addr = "0.0.0.0:41000"
+# Optional pre-shared authentication token (must match [relay].auth_token in win-agent.toml).
+# Leave empty only on private/loopback testing; set a strong secret for public EC2/OCI hosts.
+auth_token = ""
 socket_recv_buffer_bytes = 8388608
 socket_send_buffer_bytes = 8388608
 
@@ -15,7 +18,7 @@ max_jitter_delay_ms = 60
 metrics_interval_secs = 10
 
 # Outbound stream forwarding targets (keyed by stream_id from win-agent)
-# Client-side ISP switches are absorbed in the reorder engine so Castr ingest stays continuous.
+# These targets can be hot-added, edited, or removed live from the Windows app without restarting!
 [[targets]]
 stream_id = 1
 name = "Castr Primary (vMix -> YouTube/FB/X/TG)"

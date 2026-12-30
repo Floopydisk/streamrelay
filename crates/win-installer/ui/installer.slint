@@ -1,0 +1,363 @@
+import { Palette } from "std-widgets.slint";
+
+export global SetupState {
+    in-out property <string> app-version: "0.1.0";
+    in-out property <string> install-dir: "";
+    in-out property <string> config-path: "";
+    in-out property <bool> already-installed: false;
+    in-out property <bool> create-desktop-shortcut: true;
+    in-out property <bool> create-start-menu-shortcut: true;
+    in-out property <bool> launch-after-install: true;
+    in-out property <bool> busy: false;
+    in-out property <bool> finished: false;
+    in-out property <bool> failed: false;
+    in-out property <float> progress: 0.0; // 0.0 .. 1.0
+    in-out property <string> status-text: "Ready to install Stream.Bond on this Windows workstation.";
+    in-out property <string> payload-info: "Self-contained x64 release bundle";
+}
+
+export global SetupActions {
+    callback start-install();
+    callback start-uninstall();
+    callback launch-app();
+    callback close-setup();
+}
+
+component ToggleRow inherits Rectangle {
+    in property <string> label;
+    in property <string> subtitle: "";
+    in-out property <bool> checked: true;
+    in property <bool> enabled: true;
+
+    vertical-stretch: 0;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: ta.has-hover && root.enabled ? #ffffff28 : #ffffff14;
+    background: ta.has-hover && root.enabled ? #16202c : #0e1620;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.checked = !root.checked; }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 10px;
+        alignment: space-between;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: root.label;
+                font-size: 0.78rem;
+                font-weight: 600;
+                color: #f1f5f9;
+            }
+            if root.subtitle != "" : Text {
+                text: root.subtitle;
+                font-size: 0.67rem;
+                color: #8b9bb0;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 38px;
+                height: 20px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.checked ? #22e58488 : #ffffff26;
+                background: root.checked ? #15c970 : #0a1017;
+
+                Rectangle {
+                    width: 14px;
+                    height: 14px;
+                    y: 3px;
+                    x: root.checked ? 21px : 3px;
+                    border-radius: 7px;
+                    background: root.checked ? #ffffff : #64748b;
+                }
+            }
+        }
+    }
+}
+
+component SetupButton inherits Rectangle {
+    in property <string> label;
+    in property <string> tone: "primary"; // "primary" | "secondary" | "danger"
+    in property <bool> enabled: true;
+    callback clicked();
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: 36px;
+    border-radius: 9px;
+    border-width: 1px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    border-color:
+        tone == "primary" ? #22e58488
+        : tone == "danger" ? #f8717177
+        : (ta.has-hover ? #ffffff36 : #ffffff1e);
+    background:
+        tone == "primary" ? (ta.has-hover ? #18cf74 : #12b866)
+        : tone == "danger" ? (ta.has-hover ? #ef444438 : #ef444422)
+        : (ta.has-hover ? #1a2533 : #111a24);
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-size: 0.80rem;
+            font-weight: 700;
+            color:
+                root.tone == "primary" ? #04150c
+                : root.tone == "danger" ? #fca5a5
+                : #e2e8f0;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component InstallerWindow inherits Window {
+    title: "Stream.Bond Setup";
+    width: 580px;
+    height: 460px;
+    background: #070b10;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    // Subtle atmospheric teal wash matching Stream.Bond branding
+    Rectangle {
+        x: 160px;
+        y: -260px;
+        width: 560px;
+        height: 560px;
+        background: @radial-gradient(circle, #0f765d50 0%, #0a363622 45%, transparent 72%);
+    }
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        padding: 20px;
+        spacing: 14px;
+
+        // Header
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 11px;
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: @image-url("../../win-agent/ui/icons/logo.svg");
+                        width: 40px;
+                        height: 40px;
+                    }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    alignment: center;
+                    Text {
+                        text: "Stream.Bond Setup";
+                        font-size: 1.12rem;
+                        font-weight: 800;
+                        color: #f1f5f9;
+                    }
+                    Text {
+                        text: "Dual-ISP Broadcast Steering Agent · v\{SetupState.app-version} (Windows x64)";
+                        font-size: 0.71rem;
+                        color: #94a3b8;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    horizontal-stretch: 0;
+                    height: 24px;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: #22e58455;
+                    background: #15b86a22;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text {
+                            text: SetupState.already-installed ? "INSTALLED" : "STANDALONE";
+                            font-size: 0.62rem;
+                            font-weight: 700;
+                            color: #22e584;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Main glass panel
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: #ffffff18;
+            background: #0d151ee8;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                alignment: start;
+
+                // Destination directory
+                VerticalLayout {
+                    spacing: 5px;
+                    Text {
+                        text: "Install Location";
+                        font-size: 0.74rem;
+                        font-weight: 700;
+                        color: #cbd5e1;
+                    }
+                    Rectangle {
+                        height: 32px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: dir-inp.has-focus ? #38bdf877 : #ffffff1a;
+                        background: #090f16;
+                        clip: true;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            dir-inp := TextInput {
+                                text <=> SetupState.install-dir;
+                                enabled: !SetupState.busy && !SetupState.finished;
+                                font-size: 0.74rem;
+                                color: #f1f5f9;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Text {
+                        text: "User config: \{SetupState.config-path} (preserved on upgrade)";
+                        font-size: 0.66rem;
+                        color: #64748b;
+                        overflow: elide;
+                    }
+                }
+
+                // Options
+                VerticalLayout {
+                    spacing: 7px;
+                    ToggleRow {
+                        label: "Create Desktop shortcut";
+                        subtitle: "Adds a Stream.Bond launcher icon on your Desktop";
+                        checked <=> SetupState.create-desktop-shortcut;
+                        enabled: !SetupState.busy && !SetupState.finished;
+                    }
+                    ToggleRow {
+                        label: "Create Start Menu shortcut & Installed Apps entry";
+                        subtitle: "Registers Stream.Bond in Start Menu and Windows Installed Apps";
+                        checked <=> SetupState.create-start-menu-shortcut;
+                        enabled: !SetupState.busy && !SetupState.finished;
+                    }
+                    ToggleRow {
+                        label: "Launch Stream.Bond after installation";
+                        checked <=> SetupState.launch-after-install;
+                        enabled: !SetupState.busy && !SetupState.finished;
+                    }
+                }
+
+                // Status & progress bar
+                VerticalLayout {
+                    spacing: 6px;
+                    Rectangle {
+                        height: 6px;
+                        border-radius: 3px;
+                        background: #ffffff14;
+                        clip: true;
+
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            height: parent.height;
+                            width: parent.width * clamp(SetupState.progress, 0.0, 1.0);
+                            border-radius: 3px;
+                            background: SetupState.failed
+                                ? #f87171
+                                : @linear-gradient(90deg, #10b981 0%, #22e584 100%);
+                        }
+                    }
+
+                    Text {
+                        text: SetupState.status-text;
+                        font-size: 0.72rem;
+                        color: SetupState.failed ? #fca5a5 : (SetupState.finished ? #22e584 : #94a3b8);
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        // Bottom action footer
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+
+            Text {
+                text: SetupState.payload-info;
+                font-size: 0.67rem;
+                color: #64748b;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                if SetupState.already-installed && !SetupState.finished : SetupButton {
+                    label: "Uninstall";
+                    tone: "danger";
+                    enabled: !SetupState.busy;
+                    clicked => { SetupActions.start-uninstall(); }
+                }
+
+                if !SetupState.finished : SetupButton {
+                    label: SetupState.already-installed ? "Upgrade / Reinstall" : "Install Stream.Bond";
+                    enabled: !SetupState.busy;
+                    clicked => { SetupActions.start-install(); }
+                }
+
+                if SetupState.finished && !SetupState.failed : SetupButton {
+                    label: "Launch Stream.Bond";
+                    clicked => { SetupActions.launch-app(); }
+                }
+
+                SetupButton {
+                    label: SetupState.finished ? "Close" : "Cancel";
+                    tone: "secondary";
+                    enabled: !SetupState.busy;
+                    clicked => { SetupActions.close-setup(); }
+                }
+            }
+        }
+    }
+}

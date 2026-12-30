@@ -3698,6 +3698,7 @@ dependencies = [
  "bytes",
  "crc32fast",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -5519,6 +5520,7 @@ dependencies = [
  "chrono",
  "clap",
  "if-addrs",
+ "libloading",
  "linux-relay",
  "notify",
  "proto",
@@ -5532,6 +5534,18 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "win-installer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crc32fast",
+ "flate2",
+ "slint",
+ "slint-build",
 ]
 
 [[package]]
