@@ -3,8 +3,11 @@ use thiserror::Error;
 
 use crate::header::{HEADER_LEN, MAGIC, PROTOCOL_VERSION, PacketFlags, PacketHeader, TrafficTier};
 
-/// Maximum UDP payload carried inside a single framed tunnel packet (keeps under common 1500 MTU).
+/// Maximum UDP payload carried inside a single framed data packet (keeps under common 1500 MTU).
 pub const MAX_PAYLOAD_LEN: usize = 1400;
+
+/// Maximum payload carried inside a framed `CONTROL` / admin RPC datagram.
+pub const MAX_CONTROL_PAYLOAD_LEN: usize = 8192;
 
 /// Serialized size of [`ProbePayload`].
 pub const PROBE_PAYLOAD_LEN: usize = 32;
@@ -23,13 +26,13 @@ pub enum ProtoError {
     #[error("invalid traffic tier byte: {0}")]
     InvalidTier(u8),
 
-    #[error("payload length {0} exceeds maximum {MAX_PAYLOAD_LEN}")]
+    #[error("payload length {0} exceeds maximum allowed")]
     PayloadTooLarge(usize),
 
     #[error("packet length mismatch: header declares {declared} payload bytes, buffer has {actual}")]
     LengthMismatch { declared: usize, actual: usize },
 
-    #[error("checksum mismatch: expected 0x{expected:08x}, computed 0x{computed:08x}")]
+    #[error("checksum or auth tag mismatch: expected 0x{expected:08x}, computed 0x{computed:08x}")]
     ChecksumMismatch { expected: u32, computed: u32 },
 }
 
@@ -73,27 +76,61 @@ pub fn decode_probe_payload(buf: &[u8]) -> Result<ProbePayload, ProtoError> {
     })
 }
 
-fn compute_checksum(header_without_crc: &[u8], payload: &[u8]) -> u32 {
+fn compute_integrity_tag(header_without_crc: &[u8], payload: &[u8], auth_key: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
+    if !auth_key.is_empty() {
+        hasher.update(auth_key);
+    }
     hasher.update(header_without_crc);
     hasher.update(payload);
+    if !auth_key.is_empty() {
+        hasher.update(auth_key);
+    }
     hasher.finalize()
 }
 
-/// Encodes a header and payload into a newly allocated [`Bytes`] buffer with CRC32 integrity check.
+fn max_len_for_flags(flags: PacketFlags) -> usize {
+    if flags.contains(PacketFlags::CONTROL) && !flags.contains(PacketFlags::DATA) {
+        MAX_CONTROL_PAYLOAD_LEN
+    } else {
+        MAX_PAYLOAD_LEN
+    }
+}
+
+/// Encodes a header and payload with standard unauthenticated CRC32 integrity check.
 pub fn encode_packet(header: &PacketHeader, payload: &[u8]) -> Result<Bytes, ProtoError> {
+    encode_packet_auth(header, payload, &[])
+}
+
+/// Encodes a header and payload with optional pre-shared key integrity authentication.
+pub fn encode_packet_auth(
+    header: &PacketHeader,
+    payload: &[u8],
+    auth_key: &[u8],
+) -> Result<Bytes, ProtoError> {
     let mut out = BytesMut::with_capacity(HEADER_LEN + payload.len());
-    encode_packet_into(header, payload, &mut out)?;
+    encode_packet_into_auth(header, payload, auth_key, &mut out)?;
     Ok(out.freeze())
 }
 
-/// Bounds-checked encoding into a reusable [`BytesMut`] buffer.
+/// Bounds-checked encoding into a reusable [`BytesMut`] buffer (unauthenticated).
 pub fn encode_packet_into(
     header: &PacketHeader,
     payload: &[u8],
     out: &mut BytesMut,
 ) -> Result<(), ProtoError> {
-    if payload.len() > MAX_PAYLOAD_LEN {
+    encode_packet_into_auth(header, payload, &[], out)
+}
+
+/// Bounds-checked encoding into a reusable [`BytesMut`] buffer with optional shared key.
+pub fn encode_packet_into_auth(
+    header: &PacketHeader,
+    payload: &[u8],
+    auth_key: &[u8],
+    out: &mut BytesMut,
+) -> Result<(), ProtoError> {
+    let limit = max_len_for_flags(header.flags);
+    if payload.len() > limit {
         return Err(ProtoError::PayloadTooLarge(payload.len()));
     }
     let payload_len = payload.len() as u16;
@@ -111,14 +148,19 @@ pub fn encode_packet_into(
     out.put_u64(header.seq_no);
     out.put_u64(header.ts_us);
 
-    let crc = compute_checksum(&out[start..start + HEADER_LEN - 4], payload);
-    out.put_u32(crc);
+    let tag = compute_integrity_tag(&out[start..start + HEADER_LEN - 4], payload, auth_key);
+    out.put_u32(tag);
     out.put_slice(payload);
     Ok(())
 }
 
 /// Bounds-checked decoding with magic, version, length, and CRC32 verification.
 pub fn decode_packet(buf: &[u8]) -> Result<Packet, ProtoError> {
+    decode_packet_auth(buf, &[])
+}
+
+/// Bounds-checked decoding with optional pre-shared key integrity verification.
+pub fn decode_packet_auth(buf: &[u8], auth_key: &[u8]) -> Result<Packet, ProtoError> {
     if buf.len() < HEADER_LEN {
         return Err(ProtoError::Truncated {
             expected: HEADER_LEN,
@@ -142,7 +184,8 @@ pub fn decode_packet(buf: &[u8]) -> Result<Packet, ProtoError> {
     let wan_id = u16::from_be_bytes(buf[12..14].try_into().unwrap());
     let payload_len = u16::from_be_bytes(buf[14..16].try_into().unwrap()) as usize;
 
-    if payload_len > MAX_PAYLOAD_LEN {
+    let limit = max_len_for_flags(flags);
+    if payload_len > limit {
         return Err(ProtoError::PayloadTooLarge(payload_len));
     }
 
@@ -159,7 +202,7 @@ pub fn decode_packet(buf: &[u8]) -> Result<Packet, ProtoError> {
     let expected_crc = u32::from_be_bytes(buf[32..36].try_into().unwrap());
 
     let payload_slice = &buf[HEADER_LEN..];
-    let computed_crc = compute_checksum(&buf[0..HEADER_LEN - 4], payload_slice);
+    let computed_crc = compute_integrity_tag(&buf[0..HEADER_LEN - 4], payload_slice, auth_key);
     if expected_crc != computed_crc {
         return Err(ProtoError::ChecksumMismatch {
             expected: expected_crc,
@@ -211,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_corrupted_payload() {
+    fn rejects_wrong_auth_key_and_corrupted_payload() {
         let hdr = PacketHeader::new(
             PacketFlags::new(PacketFlags::DATA),
             TrafficTier::Tier1Broadcast,
@@ -221,10 +264,17 @@ mod tests {
             100,
             5,
         );
-        let mut wire = encode_packet(&hdr, b"hello").unwrap().to_vec();
-        wire[HEADER_LEN + 2] ^= 0xFF;
+        let wire = encode_packet_auth(&hdr, b"hello", b"studio-secret").unwrap();
+        assert!(decode_packet_auth(&wire, b"studio-secret").is_ok());
         assert!(matches!(
-            decode_packet(&wire),
+            decode_packet_auth(&wire, b"wrong-secret"),
+            Err(ProtoError::ChecksumMismatch { .. })
+        ));
+
+        let mut corrupted = wire.to_vec();
+        corrupted[HEADER_LEN + 2] ^= 0xFF;
+        assert!(matches!(
+            decode_packet_auth(&corrupted, b"studio-secret"),
             Err(ProtoError::ChecksumMismatch { .. })
         ));
     }
