@@ -1,0 +1,12 @@
+{
+  "name": "stream-bond-workspace",
+  "private": true,
+  "description": "Delegation scripts for running and building the Cloudflare Pages website in ./site",
+  "scripts": {
+    "dev": "npm --prefix site run dev",
+    "build": "npm --prefix site run build",
+    "lint": "npm --prefix site run lint",
+    "preview": "npm --prefix site run preview",
+    "postinstall": "npm --prefix site install"
+  }
+}

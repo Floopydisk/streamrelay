@@ -92,7 +92,11 @@ impl MultiPathReceiver {
                     let (len, src) = match res {
                         Ok(v) => v,
                         Err(err) => {
-                            warn!("UDP recv_from error: {err}");
+                            if err.kind() == std::io::ErrorKind::ConnectionReset {
+                                debug!("ignoring UDP WSAECONNRESET (disconnected peer ICMP): {err}");
+                            } else {
+                                warn!("UDP recv_from error: {err}");
+                            }
                             continue;
                         }
                     };

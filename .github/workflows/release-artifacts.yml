@@ -119,11 +119,12 @@ jobs:
           Copy-Item -Force "README.md" "$AgentDir\README.md"
           Compress-Archive -Path "$AgentDir\*" -DestinationPath "release-staging\stream-bond-agent-$env:TAG-x86_64-pc-windows-msvc.zip" -Force
 
-          # 3. Windows CLI Relay ZIP
+          # 3. Windows CLI Relay ZIP (includes Windows Service setup script)
           $RelayDir = "staging-relay"
           New-Item -ItemType Directory -Force -Path $RelayDir | Out-Null
           Copy-Item -Force "target\x86_64-pc-windows-msvc\release\stream-bond-relay.exe" "$RelayDir\stream-bond-relay.exe"
           Copy-Item -Force "config\linux-relay.toml" "$RelayDir\linux-relay.toml"
+          Copy-Item -Force "deploy\windows\setup-relay.ps1" "$RelayDir\setup-relay.ps1"
           Copy-Item -Force "README.md" "$RelayDir\README.md"
           Compress-Archive -Path "$RelayDir\*" -DestinationPath "release-staging\stream-bond-relay-$env:TAG-x86_64-pc-windows-msvc.zip" -Force
 
@@ -188,6 +189,7 @@ jobs:
       - name: Download all staged release artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: "*-artifacts"
           path: release-assets
           merge-multiple: true
 

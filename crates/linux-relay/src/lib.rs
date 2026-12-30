@@ -6,9 +6,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use proto::{
     ADMIN_STREAM_ID, PacketFlags, PacketHeader, RelayAdminRequest, RelayAdminResponse,
     RelayTargetSpec, TrafficTier, decode_admin_request, encode_admin_response, encode_packet_auth,
@@ -95,15 +96,23 @@ impl From<&RelayTargetSpec> for TargetConfig {
     }
 }
 
-/// Live shared state enabling zero-restart hot-reload from SIGHUP or authenticated Windows RPC.
+/// Live shared state enabling zero-restart hot-reload from SIGHUP, disk watcher, Windows SCM, or authenticated client RPC.
 pub struct LiveRelayController {
     config_path: Option<PathBuf>,
     config: RwLock<RelayConfig>,
     revision: AtomicU64,
+    last_self_write_ms: AtomicU64,
     started_at: Instant,
     forwarders: Arc<ForwarderPool>,
     reorder_tx: watch::Sender<AggregatorConfig>,
     telemetry: Arc<SharedStreamTelemetry>,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl LiveRelayController {
@@ -194,7 +203,7 @@ impl LiveRelayController {
         Ok(msg)
     }
 
-    /// Hot-reloads targets & reorder settings from disk (used on SIGHUP).
+    /// Hot-reloads targets & reorder settings from disk (used by file watcher, SIGHUP, and Windows SCM).
     pub fn reload_from_disk(&self) -> Result<()> {
         let Some(path) = self.config_path.as_ref() else {
             return Ok(());
@@ -213,8 +222,18 @@ impl LiveRelayController {
             cfg.reorder = disk_cfg.reorder;
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
-        info!(path = %path.display(), "hot-reloaded relay.toml live via SIGHUP");
+        info!(path = %path.display(), "hot-reloaded relay config live from disk");
         Ok(())
+    }
+
+    /// Returns true if the relay itself just persisted the config file via remote RPC,
+    /// preventing redundant self-triggered file-watcher reloads.
+    pub fn is_recent_self_write(&self) -> bool {
+        let last = self.last_self_write_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        now_epoch_ms().saturating_sub(last) < 1_500
     }
 
     fn persist_locked(&self, cfg: &RelayConfig) {
@@ -223,6 +242,8 @@ impl LiveRelayController {
         };
         match toml::to_string_pretty(cfg) {
             Ok(rendered) => {
+                self.last_self_write_ms
+                    .store(now_epoch_ms(), Ordering::Relaxed);
                 if let Err(err) = std::fs::write(path, rendered) {
                     warn!(path = %path.display(), "could not persist live relay config ({err}); running in memory");
                 }
@@ -230,6 +251,83 @@ impl LiveRelayController {
             Err(err) => warn!("failed to serialize relay config: {err}"),
         }
     }
+}
+
+/// Watches the relay TOML config file on disk (Windows ReadDirectoryChangesW / Linux inotify)
+/// and hot-reloads targets and reorder settings live without restarting or dropping active streams.
+pub fn spawn_relay_config_watcher(
+    config_path: PathBuf,
+    controller: Arc<LiveRelayController>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let watch_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let target_name = config_path.file_name().map(|s| s.to_os_string());
+
+    let (fs_tx, mut fs_rx) = mpsc::channel::<()>(16);
+
+    let mut watcher: RecommendedWatcher =
+        notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if let Ok(event) = res {
+                let interesting =
+                    matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_));
+                if !interesting {
+                    return;
+                }
+                let matches_target = target_name.as_ref().is_none_or(|name| {
+                    event
+                        .paths
+                        .iter()
+                        .any(|p| p.file_name().is_some_and(|n| n == name))
+                });
+                if matches_target {
+                    let _ = fs_tx.try_send(());
+                }
+            }
+        })?;
+
+    if watch_dir.exists() {
+        watcher.watch(&watch_dir, RecursiveMode::NonRecursive)?;
+    }
+
+    tokio::spawn(async move {
+        // Keep watcher alive inside this task until shutdown.
+        let _watcher_guard = watcher;
+
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                maybe_ev = fs_rx.recv() => {
+                    if maybe_ev.is_none() {
+                        break;
+                    }
+                    // Debounce rapid editor write/rename cycles (Notepad, VS Code, PowerShell Set-Content).
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    while fs_rx.try_recv().is_ok() {}
+
+                    if controller.is_recent_self_write() {
+                        continue;
+                    }
+
+                    if let Err(err) = controller.reload_from_disk() {
+                        warn!(
+                            path = %config_path.display(),
+                            "ignoring invalid relay config edit (keeping existing config): {err:#}"
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(())
 }
 
 /// Handle to a running relay instance (useful for both CLI daemon and end-to-end tests).
@@ -292,6 +390,7 @@ pub async fn start_relay_with_config_path(
         config_path,
         config: RwLock::new(config),
         revision: AtomicU64::new(1),
+        last_self_write_ms: AtomicU64::new(0),
         started_at: Instant::now(),
         forwarders: Arc::clone(&forwarders),
         reorder_tx,

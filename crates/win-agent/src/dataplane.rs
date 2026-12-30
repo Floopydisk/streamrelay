@@ -176,6 +176,7 @@ pub async fn run_dataplane(
     let mut seq_counters: HashMap<u32, u64> = HashMap::new();
     let mut reset_epochs: HashMap<u32, u64> = HashMap::new();
     let mut remote_relay = RemoteRelayViewModel::default();
+    let mut relay_was_connected = false;
     let mut probe_seq: u64 = 1;
     let mut admin_req_seq: u64 = 1;
     let mut dante_bypassed_frames: u64 = 0;
@@ -257,6 +258,35 @@ pub async fn run_dataplane(
         &capture_handle,
     );
 
+    // Auto-connect immediately on startup: probe every active WAN and request relay status
+    // right away without waiting for periodic intervals.
+    if let Some(relay_addr) = resolved_initial {
+        send_probe_burst(
+            &startup_cfg,
+            relay_addr,
+            &mut policy,
+            &wan_pool,
+            &mut pending_probes,
+            &mut probe_seq,
+            &mut events,
+        )
+        .await;
+        admin_req_seq = admin_req_seq.wrapping_add(1);
+        let init_req = RelayAdminRequest::GetStatus {
+            req_id: admin_req_seq,
+        };
+        send_admin_request(
+            &init_req,
+            &policy,
+            &wan_pool,
+            None,
+            true,
+            relay_addr,
+            startup_cfg.relay.auth_token.as_bytes(),
+        )
+        .await;
+    }
+
     let mut current_probe_interval_ms = startup_cfg.relay.probe_interval_ms.max(100);
     let mut probe_tick = tokio::time::interval(Duration::from_millis(current_probe_interval_ms));
     let mut return_flush_tick = tokio::time::interval(Duration::from_millis(15));
@@ -331,10 +361,13 @@ pub async fn run_dataplane(
                 if let Some(req) = pending_admin_req {
                     let cfg = state.current_config();
                     if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                        let broadcast_unsynced = matches!(req, RelayAdminRequest::GetStatus { .. }) && !remote_relay.synced;
                         send_admin_request(
                             &req,
                             &policy,
                             &wan_pool,
+                            None,
+                            broadcast_unsynced,
                             relay_addr,
                             cfg.relay.auth_token.as_bytes(),
                         ).await;
@@ -366,8 +399,32 @@ pub async fn run_dataplane(
                 if cfg_after.relay.endpoint != endpoint_before || cfg_after.relay.auth_token != auth_before {
                     cached_relay_addr = None;
                     pending_probes.clear();
+                    relay_was_connected = false;
+                    remote_relay.synced = false;
+                    remote_relay.last_message = "Connecting to cloud relay...".into();
                     shared_auth_key.store(Arc::new(cfg_after.relay.auth_token.as_bytes().to_vec()));
-                    let _ = get_or_resolve_relay_addr(&cfg_after.relay.endpoint, &mut cached_relay_addr).await;
+                    if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg_after.relay.endpoint, &mut cached_relay_addr).await {
+                        send_probe_burst(
+                            &cfg_after,
+                            relay_addr,
+                            &mut policy,
+                            &wan_pool,
+                            &mut pending_probes,
+                            &mut probe_seq,
+                            &mut events,
+                        ).await;
+                        admin_req_seq = admin_req_seq.wrapping_add(1);
+                        let req = RelayAdminRequest::GetStatus { req_id: admin_req_seq };
+                        send_admin_request(
+                            &req,
+                            &policy,
+                            &wan_pool,
+                            None,
+                            true,
+                            relay_addr,
+                            cfg_after.relay.auth_token.as_bytes(),
+                        ).await;
+                    }
                 }
                 let next_interval = cfg_after.relay.probe_interval_ms.max(100);
                 if next_interval != current_probe_interval_ms {
@@ -408,6 +465,50 @@ pub async fn run_dataplane(
                             let rtt_ms = received_at.saturating_duration_since(sent_at).as_secs_f64() * 1000.0;
                             policy.record_probe_ack(&wan_id, rtt_ms, received_at);
                             drain_policy_events(&mut policy, &mut events);
+
+                            // Immediately complete relay handshake & UI sync on initial connect or reconnect
+                            if !relay_was_connected || !remote_relay.synced {
+                                let cfg = state.current_config();
+                                if !relay_was_connected {
+                                    relay_was_connected = true;
+                                    push_event(
+                                        &mut events,
+                                        "ok",
+                                        format!(
+                                            "Connected to cloud relay {} via {} ({:.0} ms)",
+                                            cfg.relay.endpoint, wan_id, rtt_ms
+                                        ),
+                                    );
+                                }
+                                if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                                    admin_req_seq = admin_req_seq.wrapping_add(1);
+                                    let req = RelayAdminRequest::GetStatus { req_id: admin_req_seq };
+                                    send_admin_request(
+                                        &req,
+                                        &policy,
+                                        &wan_pool,
+                                        Some(wan_id.as_str()),
+                                        false,
+                                        relay_addr,
+                                        cfg.relay.auth_token.as_bytes(),
+                                    ).await;
+                                }
+                                publish_ui_snapshot(
+                                    &state,
+                                    &mut policy,
+                                    &wan_pool,
+                                    &mut wan_inbound_rates,
+                                    &stream_stats,
+                                    &remote_relay,
+                                    &capture_handle,
+                                    dante_bypassed_frames,
+                                    &detected_nics,
+                                    &running_procs,
+                                    &mut installed_apps,
+                                    &events,
+                                    received_at,
+                                );
+                            }
                         }
                     }
                     WanRxEvent::ReturnData { wan_id, stream_id, seq_no, payload, received_at } => {
@@ -566,48 +667,36 @@ pub async fn run_dataplane(
                 drain_policy_events(&mut policy, &mut events);
 
                 // Send fresh authenticated probe over every active WAN socket.
-                // IMPORTANT: If send_to returns Err (e.g. unplugged Ethernet cable / WSAENETUNREACH),
-                // record an immediate probe timeout so failover fires without stalling!
                 if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
-                    let auth = cfg.relay.auth_token.as_bytes();
-                    for (wan_id, wire_wan_id, sock) in wan_pool.active_sockets() {
-                        let pid = probe_seq;
-                        probe_seq = probe_seq.wrapping_add(1);
-                        let payload = encode_probe_payload(&ProbePayload {
-                            probe_id: pid,
-                            client_tx_us: now_unix_us(),
-                            relay_rx_us: 0,
-                            relay_tx_us: 0,
-                        });
-                        let hdr = PacketHeader::new(
-                            PacketFlags::new(PacketFlags::PROBE | PacketFlags::CONTROL),
-                            TrafficTier::Tier1Broadcast,
-                            0,
-                            wire_wan_id,
-                            pid,
-                            now_unix_us(),
-                            payload.len() as u16,
-                        );
-                        if let Ok(wire) = encode_packet_auth(&hdr, &payload, auth) {
-                            if let Some(tracker) = policy.tracker_mut(&wan_id) {
-                                tracker.record_probe_sent();
-                            }
-                            match sock.send_to(&wire, relay_addr).await {
-                                Ok(_) => {
-                                    pending_probes.insert((wan_id, pid), now);
-                                }
-                                Err(err) => {
-                                    debug!(wan = %wan_id, "probe send_to failed ({err}); counting as immediate probe loss");
-                                    policy.record_probe_timeout(&wan_id, now);
-                                }
-                            }
-                        }
-                    }
-                    drain_policy_events(&mut policy, &mut events);
+                    send_probe_burst(
+                        &cfg,
+                        relay_addr,
+                        &mut policy,
+                        &wan_pool,
+                        &mut pending_probes,
+                        &mut probe_seq,
+                        &mut events,
+                    ).await;
+                }
+
+                // Detect relay loss so auto-reconnect immediately re-syncs status once the relay returns.
+                let any_active_link = policy
+                    .telemetry_snapshots(now)
+                    .iter()
+                    .any(|(t, _)| t.enabled && t.probes_acked > 0 && t.health != LinkHealthState::Down);
+                if !any_active_link && relay_was_connected {
+                    relay_was_connected = false;
+                    remote_relay.synced = false;
+                    remote_relay.last_message = "Reconnecting to cloud relay...".into();
+                    push_event(
+                        &mut events,
+                        "warn",
+                        format!("Cloud relay {} unreachable — auto-reconnecting...", cfg.relay.endpoint),
+                    );
                 }
             }
             _ = relay_sync_tick.tick() => {
-                // Periodically refresh remote Linux relay targets & stream telemetry live
+                // Periodically refresh remote relay targets & stream telemetry live
                 let cfg = state.current_config();
                 if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
                     admin_req_seq = admin_req_seq.wrapping_add(1);
@@ -616,6 +705,8 @@ pub async fn run_dataplane(
                         &req,
                         &policy,
                         &wan_pool,
+                        None,
+                        !remote_relay.synced,
                         relay_addr,
                         cfg.relay.auth_token.as_bytes(),
                     ).await;
@@ -625,7 +716,7 @@ pub async fn run_dataplane(
                 let cfg = state.current_config();
                 running_procs = scan_running_processes();
                 detected_nics = enumerate_interfaces(&cfg.exclusions);
-                // Auto-reconcile WAN sockets on NIC hot-plug or DHCP IP renewal!
+                // Auto-reconcile WAN sockets on NIC hot-plug, wake-from-sleep, or DHCP IP renewal!
                 let (added, removed) = reconcile_sockets_and_listeners(
                     &cfg.wans,
                     &detected_nics,
@@ -645,6 +736,34 @@ pub async fn run_dataplane(
                             added, removed
                         ),
                     );
+                    if !added.is_empty() {
+                        // Force fresh DNS resolution and probe immediately over newly bound NICs
+                        cached_relay_addr = None;
+                        if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                            send_probe_burst(
+                                &cfg,
+                                relay_addr,
+                                &mut policy,
+                                &wan_pool,
+                                &mut pending_probes,
+                                &mut probe_seq,
+                                &mut events,
+                            ).await;
+                            if !remote_relay.synced {
+                                admin_req_seq = admin_req_seq.wrapping_add(1);
+                                let req = RelayAdminRequest::GetStatus { req_id: admin_req_seq };
+                                send_admin_request(
+                                    &req,
+                                    &policy,
+                                    &wan_pool,
+                                    None,
+                                    true,
+                                    relay_addr,
+                                    cfg.relay.auth_token.as_bytes(),
+                                ).await;
+                            }
+                        }
+                    }
                 }
                 let cur_relay_addr = cached_relay_addr.as_ref().map(|(_, a, _)| *a);
                 sync_capture_routing(
@@ -1225,7 +1344,23 @@ fn reconcile_sockets_and_listeners(
             let wan_key = id.clone();
             let handle = tokio::spawn(async move {
                 let mut buf = vec![0u8; 9000];
-                while let Ok((len, _)) = sock.recv_from(&mut buf).await {
+                // IMPORTANT: On Windows (Winsock), sending UDP probes to a restarting or offline
+                // relay produces ICMP Port Unreachable -> recv_from returns WSAECONNRESET (10054).
+                // Never exit this loop on transient errors, otherwise the WAN can never auto-reconnect!
+                loop {
+                    let len = match sock.recv_from(&mut buf).await {
+                        Ok((len, _)) => len,
+                        Err(err) => match err.kind() {
+                            std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted => continue,
+                            _ => {
+                                debug!(wan = %wan_key, "transient WAN UDP recv_from error: {err}");
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                                continue;
+                            }
+                        },
+                    };
                     let rx_at = Instant::now();
                     let key_guard = auth.load();
                     if let Ok(pkt) = decode_packet_auth(&buf[..len], &key_guard) {
@@ -1263,26 +1398,82 @@ fn reconcile_sockets_and_listeners(
     (added, removed)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn send_probe_burst(
+    cfg: &AgentConfig,
+    relay_addr: SocketAddr,
+    policy: &mut SteeringPolicy,
+    wan_pool: &WanSocketPool,
+    pending_probes: &mut HashMap<(String, u64), Instant>,
+    probe_seq: &mut u64,
+    events: &mut VecDeque<EventLogEntry>,
+) {
+    let now = Instant::now();
+    let auth = cfg.relay.auth_token.as_bytes();
+    for (wan_id, wire_wan_id, sock) in wan_pool.active_sockets() {
+        let pid = *probe_seq;
+        *probe_seq = probe_seq.wrapping_add(1);
+        let payload = encode_probe_payload(&ProbePayload {
+            probe_id: pid,
+            client_tx_us: now_unix_us(),
+            relay_rx_us: 0,
+            relay_tx_us: 0,
+        });
+        let hdr = PacketHeader::new(
+            PacketFlags::new(PacketFlags::PROBE | PacketFlags::CONTROL),
+            TrafficTier::Tier1Broadcast,
+            0,
+            wire_wan_id,
+            pid,
+            now_unix_us(),
+            payload.len() as u16,
+        );
+        if let Ok(wire) = encode_packet_auth(&hdr, &payload, auth) {
+            if let Some(tracker) = policy.tracker_mut(&wan_id) {
+                tracker.record_probe_sent();
+            }
+            match sock.send_to(&wire, relay_addr).await {
+                Ok(_) => {
+                    pending_probes.insert((wan_id, pid), now);
+                }
+                Err(err) => {
+                    debug!(wan = %wan_id, "probe send_to failed ({err}); counting as immediate probe loss");
+                    policy.record_probe_timeout(&wan_id, now);
+                }
+            }
+        }
+    }
+    drain_policy_events(policy, events);
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn send_admin_request(
     req: &RelayAdminRequest,
     policy: &SteeringPolicy,
     wan_pool: &WanSocketPool,
+    preferred_wan: Option<&str>,
+    broadcast_all_when_unsynced: bool,
     relay_addr: SocketAddr,
     auth_key: &[u8],
 ) {
     let Ok(payload) = encode_admin_request(req) else {
         return;
     };
-    let mut target_wans = policy.select_paths(true, true).target_wans;
-    if target_wans.is_empty() {
-        target_wans = wan_pool
-            .active_sockets()
-            .into_iter()
-            .take(1)
-            .map(|(id, _, _)| id)
-            .collect();
+    let mut candidate_wans: Vec<String> = Vec::new();
+    if let Some(pref) = preferred_wan {
+        candidate_wans.push(pref.to_string());
     }
-    for wan_id in target_wans {
+    for wan_id in policy.select_paths(true, true).target_wans {
+        if !candidate_wans.iter().any(|w| w == &wan_id) {
+            candidate_wans.push(wan_id);
+        }
+    }
+    for (wan_id, _, _) in wan_pool.active_sockets() {
+        if !candidate_wans.iter().any(|w| w == &wan_id) {
+            candidate_wans.push(wan_id);
+        }
+    }
+    for wan_id in candidate_wans {
         if let Some(bound) = wan_pool.get(&wan_id) {
             let hdr = PacketHeader::new(
                 PacketFlags::new(PacketFlags::CONTROL),
@@ -1294,8 +1485,11 @@ async fn send_admin_request(
                 payload.len() as u16,
             );
             if let Ok(wire) = encode_packet_auth(&hdr, &payload, auth_key) {
-                let _ = bound.socket.send_to(&wire, relay_addr).await;
-                break;
+                if bound.socket.send_to(&wire, relay_addr).await.is_ok()
+                    && !broadcast_all_when_unsynced
+                {
+                    break;
+                }
             }
         }
     }

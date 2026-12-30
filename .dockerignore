@@ -4,6 +4,10 @@
 target
 dist
 docs
+site
+package.json
+package-lock.json
+node_modules
 deploy/windows
 crates/win-agent
 crates/win-installer
