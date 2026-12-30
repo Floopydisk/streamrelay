@@ -1,0 +1,18 @@
+# Changelog
+
+## [0.1.1](https://github.com/Floopydisk/streamrelay/compare/v0.1.0...v0.1.1) (2026-12-30)
+
+
+### Features
+
+* add release infrastructure and protocol versioning ([05f7e22](https://github.com/Floopydisk/streamrelay/commit/05f7e228a45bde3509926d11194eee5d83f49e94))
+* God is good ([e15fd7b](https://github.com/Floopydisk/streamrelay/commit/e15fd7b93b93458674af258f2962a01d46ab2ed7))
+* improved linux relay service ([8cb77be](https://github.com/Floopydisk/streamrelay/commit/8cb77bea29844375d3bf8383670d15678e1dbc4d))
+* improved windows agent service ([2764dd6](https://github.com/Floopydisk/streamrelay/commit/2764dd6b06f56fdaf175329f826d2c94da9556b3))
+* updated devops ([122c8ba](https://github.com/Floopydisk/streamrelay/commit/122c8bada6a8f853e450814ee4807cfd82c8fef4))
+* **win-agent:** add automatic installed broadcast app discovery ([47b4d5c](https://github.com/Floopydisk/streamrelay/commit/47b4d5c3de6885681b3aefe01d9ac75a7a52a82d))
+
+
+### Refactoring
+
+* **win-agent:** modularize Slint UI components and styles ([a2ed6c6](https://github.com/Floopydisk/streamrelay/commit/a2ed6c6a1740eebc7a38fbc22d5070ef3e2352a8))
