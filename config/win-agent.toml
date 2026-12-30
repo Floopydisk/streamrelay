@@ -97,27 +97,8 @@ local_ip = "0.0.0.0"
 enabled = true
 priority = 2
 
-# Per-application tunneling rules (toggleable live in the Slint UI without restart)
-[[apps]]
-display_name = "vMix"
-exe_name = "vMix64.exe"
-tunneled = true
-category = "Video · Castr (YT/FB/X/TG)"
+# Per-application tunneling rules are automatically discovered on first launch
+# by scanning actually installed/running broadcast applications on this workstation
+# (e.g. vMix, OBS Studio, Mixlr, EasyWorship, ProPresenter, SAM Broadcaster, VLC, Zoom).
+# You can also add, toggle, or remove any application live in the Applications page.
 
-[[apps]]
-display_name = "OBS Studio"
-exe_name = "obs64.exe"
-tunneled = true
-category = "Video · Castr (IG/TikTok)"
-
-[[apps]]
-display_name = "Mixlr"
-exe_name = "Mixlr.exe"
-tunneled = true
-category = "Audio · Live Radio"
-
-[[apps]]
-display_name = "SAM Broadcaster"
-exe_name = "SAMBC.exe"
-tunneled = true
-category = "Audio · Broadcast Automation"

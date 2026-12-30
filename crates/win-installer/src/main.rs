@@ -381,23 +381,24 @@ where
             if let Some(parent) = lnk.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            create_windows_shortcut(&lnk, &agent_exe_path, &opts.install_dir, &icon_path)?;
+            create_windows_shortcut(&lnk, &agent_exe_path, &opts.install_dir)?;
         }
     }
 
     if opts.create_desktop_shortcut {
         on_progress(0.86, "Creating Desktop shortcut...");
         if let Some(lnk) = desktop_shortcut_path() {
-            create_windows_shortcut(&lnk, &agent_exe_path, &opts.install_dir, &icon_path)?;
+            create_windows_shortcut(&lnk, &agent_exe_path, &opts.install_dir)?;
         }
     }
 
     if opts.create_start_menu_shortcut {
         on_progress(0.94, "Registering Windows Installed Apps entry...");
         let size_kb = (agent_bytes.len() / 1024).max(1) as u32;
-        register_uninstall_entry(&opts.install_dir, &uninstall_exe_path, &icon_path, size_kb)?;
+        register_uninstall_entry(&opts.install_dir, &agent_exe_path, &uninstall_exe_path, size_kb)?;
     }
 
+    notify_shell_icon_cache_refresh();
     on_progress(1.0, "Installation complete.");
     Ok(agent_exe_path)
 }
@@ -453,6 +454,7 @@ where
         }
     }
 
+    notify_shell_icon_cache_refresh();
     Ok(())
 }
 
@@ -497,10 +499,10 @@ fn create_windows_shortcut(
     lnk_path: &Path,
     target_exe: &Path,
     working_dir: &Path,
-    icon_path: &Path,
 ) -> Result<()> {
     #[cfg(windows)]
     {
+        let icon_loc = format!("{},0", target_exe.display());
         let script = r#"
 $ws = New-Object -ComObject WScript.Shell
 $sc = $ws.CreateShortcut($env:SB_LNK)
@@ -522,26 +524,31 @@ $sc.Save()
             .env("SB_LNK", lnk_path)
             .env("SB_TARGET", target_exe)
             .env("SB_WORKDIR", working_dir)
-            .env("SB_ICON", icon_path)
+            .env("SB_ICON", icon_loc)
             .status()
             .context("failed to run PowerShell to create Windows shortcut")?;
         if !status.success() {
             bail!("shortcut creation failed for {}", lnk_path.display());
         }
     }
+    #[cfg(not(windows))]
+    {
+        let _ = (lnk_path, target_exe, working_dir);
+    }
     Ok(())
 }
 
 fn register_uninstall_entry(
     install_dir: &Path,
+    agent_exe: &Path,
     uninstall_exe: &Path,
-    icon_path: &Path,
     estimated_size_kb: u32,
 ) -> Result<()> {
     #[cfg(windows)]
     {
         let uninstall_cmd = format!("\"{}\" --uninstall", uninstall_exe.display());
         let quiet_cmd = format!("\"{}\" --uninstall --silent", uninstall_exe.display());
+        let display_icon = format!("{},0", agent_exe.display());
         let entries = [
             ("DisplayName", "REG_SZ", "Stream.Bond".to_string()),
             ("DisplayVersion", "REG_SZ", APP_VERSION.to_string()),
@@ -551,11 +558,7 @@ fn register_uninstall_entry(
                 "REG_SZ",
                 install_dir.to_string_lossy().to_string(),
             ),
-            (
-                "DisplayIcon",
-                "REG_SZ",
-                icon_path.to_string_lossy().to_string(),
-            ),
+            ("DisplayIcon", "REG_SZ", display_icon),
             ("UninstallString", "REG_SZ", uninstall_cmd),
             ("QuietUninstallString", "REG_SZ", quiet_cmd),
             ("EstimatedSize", "REG_DWORD", estimated_size_kb.to_string()),
@@ -583,7 +586,24 @@ fn register_uninstall_entry(
             }
         }
     }
+    #[cfg(not(windows))]
+    {
+        let _ = (install_dir, agent_exe, uninstall_exe, estimated_size_kb);
+    }
     Ok(())
+}
+
+fn notify_shell_icon_cache_refresh() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
 }
 
 fn hidden_command(program: &str) -> Command {

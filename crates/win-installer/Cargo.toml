@@ -15,6 +15,9 @@ crc32fast.workspace = true
 flate2.workspace = true
 slint.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [build-dependencies]
 crc32fast.workspace = true
 flate2.workspace = true

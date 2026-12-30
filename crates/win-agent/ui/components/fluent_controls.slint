@@ -610,7 +610,8 @@ export component FluentSectionHeader inherits HorizontalLayout {
     @children
 }
 
-// Native Windows .exe icon renderer with crisp fallback SVGs
+// Native Windows .exe/.ico icon renderer — falls back ONLY to a clean generic placeholder
+// when the application's actual Windows executable icon cannot be extracted.
 export component ActualAppIcon inherits Rectangle {
     in property <string> kind: "custom";
     in property <image> native-icon;
@@ -633,15 +634,10 @@ export component ActualAppIcon inherits Rectangle {
     }
 
     if !root.has-native-icon : Image {
-        width: 26px;
-        height: 26px;
-        source:
-            root.kind == "vmix" ? @image-url("../icons/app-vmix.svg")
-            : root.kind == "obs" ? @image-url("../icons/app-obs.svg")
-            : root.kind == "mixlr" ? @image-url("../icons/app-mixlr.svg")
-            : root.kind == "sam" ? @image-url("../icons/app-sam.svg")
-            : root.kind == "vlc" ? @image-url("../icons/app-vlc.svg")
-            : @image-url("../icons/app-generic.svg");
+        width: 20px;
+        height: 20px;
+        source: @image-url("../icons/app-generic.svg");
+        colorize: Theme.text-secondary;
         image-fit: contain;
     }
 }

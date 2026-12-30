@@ -30,7 +30,7 @@ export struct AppItem {
     exe-name: string,
     exe-path: string,
     category: string,
-    icon-kind: string, // "vmix" | "obs" | "mixlr" | "sam" | "vlc" | "custom"
+    icon-kind: string, // "custom" (real app icon extracted from Windows binary, placeholder fallback only)
     native-icon: image,
     has-native-icon: bool,
     tunneled: bool,
@@ -218,64 +218,10 @@ export global AppData {
         { name: "Dante Audio VLAN", ipv4: "169.254.18.40", is-dante-excluded: true, exclusion-reason: "Dante/Audio keyword 'dante'" },
     ];
 
-    in-out property <[AppItem]> apps: [
-        {
-            display-name: "vMix",
-            exe-name: "vMix64.exe",
-            exe-path: "C:\\Program Files (x86)\\vMix\\vMix64.exe",
-            category: "Video · Castr (YT/FB/X/TG)",
-            icon-kind: "vmix",
-            has-native-icon: false,
-            tunneled: true,
-            running: true,
-            pid-count: 1,
-            is-preset: true,
-        },
-        {
-            display-name: "OBS Studio",
-            exe-name: "obs64.exe",
-            exe-path: "C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe",
-            category: "Video · Castr (IG/TikTok)",
-            icon-kind: "obs",
-            has-native-icon: false,
-            tunneled: true,
-            running: true,
-            pid-count: 1,
-            is-preset: true,
-        },
-        {
-            display-name: "Mixlr",
-            exe-name: "Mixlr.exe",
-            exe-path: "C:\\Users\\Studio\\AppData\\Local\\Programs\\Mixlr\\Mixlr.exe",
-            category: "Audio · Live Radio",
-            icon-kind: "mixlr",
-            has-native-icon: false,
-            tunneled: true,
-            running: false,
-            pid-count: 0,
-            is-preset: true,
-        },
-        {
-            display-name: "SAM Broadcaster",
-            exe-name: "SAMBC.exe",
-            exe-path: "C:\\Program Files (x86)\\SpacialAudio\\SAMBC\\SAMBC.exe",
-            category: "Audio · Broadcast Automation",
-            icon-kind: "sam",
-            has-native-icon: false,
-            tunneled: true,
-            running: false,
-            pid-count: 0,
-            is-preset: true,
-        },
-    ];
+    // Dynamically populated from actually installed/running broadcast apps on this workstation
+    in-out property <[AppItem]> apps: [];
 
-    in-out property <[string]> running-candidates: [
-        "chrome.exe",
-        "Zoom.exe",
-        "Discord.exe",
-        "vlc.exe",
-        "ffmpeg.exe",
-    ];
+    in-out property <[string]> running-candidates: [];
 
     in-out property <[EventItem]> events: [
         { timestamp: "19:42:08", severity: "ok", message: "Switched Tier 1 broadcast to Lifi (Primary · 14.2 ms RTT)" },
@@ -305,5 +251,6 @@ export global Logic {
     callback relay-update-reorder(string, string);
     callback refresh-interfaces();
     callback refresh-processes();
+    callback scan-installed-apps();
     callback clear-events();
 }

@@ -102,7 +102,7 @@ impl WanInboundRate {
     }
 }
 
-const PRESET_EXES: &[&str] = &["vmix64.exe", "obs64.exe", "mixlr.exe", "sambc.exe"];
+use crate::app_icons::InstalledAppIndex;
 
 /// Detects high-priority broadcast control frames and video keyframes for optional
 /// Selective Burst Redundancy (SRT control packets, H.264/HEVC IDR/SPS/PPS, MPEG-TS RAI).
@@ -195,29 +195,61 @@ pub async fn run_dataplane(
 
     let mut detected_nics = enumerate_interfaces(&initial_cfg.exclusions);
     let mut running_procs = scan_running_processes();
+    let mut installed_apps = InstalledAppIndex::scan();
 
+    // Auto-discover genuinely installed/running broadcast apps on first run (when apps list is empty)
+    if initial_cfg.apps.is_empty() {
+        let discovered =
+            installed_apps.discover_broadcast_apps(&running_procs, &initial_cfg.exclusions);
+        if !discovered.is_empty() {
+            let names: Vec<String> = discovered.iter().map(|a| a.display_name.clone()).collect();
+            let mut next_cfg = (*initial_cfg).clone();
+            next_cfg.apps = discovered;
+            if let Err(err) = state.swap_config(next_cfg.clone(), true) {
+                warn!("failed to persist discovered broadcast apps: {err:#}");
+                let _ = state.swap_config(next_cfg, false);
+            }
+            push_event(
+                &mut events,
+                "ok",
+                format!(
+                    "Detected {} installed broadcast app(s): {}",
+                    names.len(),
+                    names.join(", ")
+                ),
+            );
+        } else {
+            push_event(
+                &mut events,
+                "info",
+                "No known broadcast apps detected yet — use Scan Installed Apps or Add Application",
+            );
+        }
+    }
+
+    let startup_cfg = state.current_config();
     let now = Instant::now();
-    for wan in &initial_cfg.wans {
+    for wan in &startup_cfg.wans {
         policy.upsert_wan(&wan.id, wan.enabled, now);
     }
     reconcile_sockets_and_listeners(
-        &initial_cfg.wans,
+        &startup_cfg.wans,
         &detected_nics,
-        &initial_cfg.exclusions,
+        &startup_cfg.exclusions,
         &mut wan_pool,
         &mut wan_rx_tasks,
         &wan_rx_tx,
         &shared_auth_key,
         &mut pending_probes,
     );
-    reconcile_ingest_listeners(&initial_cfg.ingests, &mut ingest_pool, &ingest_tx);
+    reconcile_ingest_listeners(&startup_cfg.ingests, &mut ingest_pool, &ingest_tx);
 
     let mut cached_relay_addr: Option<(String, SocketAddr, Instant)> = None;
     let resolved_initial =
-        get_or_resolve_relay_addr(&initial_cfg.relay.endpoint, &mut cached_relay_addr).await;
+        get_or_resolve_relay_addr(&startup_cfg.relay.endpoint, &mut cached_relay_addr).await;
 
     sync_capture_routing(
-        &initial_cfg,
+        &startup_cfg,
         &policy,
         &wan_pool,
         &running_procs,
@@ -225,7 +257,7 @@ pub async fn run_dataplane(
         &capture_handle,
     );
 
-    let mut current_probe_interval_ms = initial_cfg.relay.probe_interval_ms.max(100);
+    let mut current_probe_interval_ms = startup_cfg.relay.probe_interval_ms.max(100);
     let mut probe_tick = tokio::time::interval(Duration::from_millis(current_probe_interval_ms));
     let mut return_flush_tick = tokio::time::interval(Duration::from_millis(15));
     let mut ui_tick = tokio::time::interval(Duration::from_millis(250));
@@ -243,6 +275,7 @@ pub async fn run_dataplane(
         dante_bypassed_frames,
         &detected_nics,
         &running_procs,
+        &mut installed_apps,
         &events,
         Instant::now(),
     );
@@ -324,6 +357,7 @@ pub async fn run_dataplane(
                         &capture_handle,
                         &mut detected_nics,
                         &mut running_procs,
+                        &mut installed_apps,
                         &mut events,
                     );
                 }
@@ -362,6 +396,7 @@ pub async fn run_dataplane(
                     dante_bypassed_frames,
                     &detected_nics,
                     &running_procs,
+                    &mut installed_apps,
                     &events,
                     Instant::now(),
                 );
@@ -442,6 +477,7 @@ pub async fn run_dataplane(
                             dante_bypassed_frames,
                             &detected_nics,
                             &running_procs,
+                            &mut installed_apps,
                             &events,
                             Instant::now(),
                         );
@@ -653,6 +689,7 @@ pub async fn run_dataplane(
                     dante_bypassed_frames,
                     &detected_nics,
                     &running_procs,
+                    &mut installed_apps,
                     &events,
                     Instant::now(),
                 );
@@ -721,6 +758,7 @@ fn handle_control_command(
     capture_handle: &CaptureEngineHandle,
     detected_nics: &mut Vec<DetectedInterface>,
     running_procs: &mut RunningProcessSnapshot,
+    installed_apps: &mut InstalledAppIndex,
     events: &mut VecDeque<EventLogEntry>,
 ) {
     let now = Instant::now();
@@ -1043,7 +1081,52 @@ fn handle_control_command(
         }
         ControlCommand::RefreshProcesses => {
             *running_procs = scan_running_processes();
-            push_event(events, "info", "Refreshed live running Windows processes");
+            *installed_apps = InstalledAppIndex::scan();
+            push_event(
+                events,
+                "info",
+                "Refreshed live running Windows processes and installed app icon paths",
+            );
+        }
+        ControlCommand::ScanInstalledApps => {
+            *running_procs = scan_running_processes();
+            *installed_apps = InstalledAppIndex::scan();
+            let discovered = installed_apps.discover_broadcast_apps(running_procs, &cfg.exclusions);
+            let mut added_names = Vec::new();
+            for app in discovered {
+                if !cfg
+                    .apps
+                    .iter()
+                    .any(|existing| existing.exe_name.eq_ignore_ascii_case(&app.exe_name))
+                {
+                    added_names.push(app.display_name.clone());
+                    cfg.apps.push(app);
+                }
+            }
+            if !added_names.is_empty() {
+                persist = true;
+                push_event(
+                    events,
+                    "ok",
+                    format!(
+                        "Scan added {} installed broadcast app(s): {}",
+                        added_names.len(),
+                        added_names.join(", ")
+                    ),
+                );
+            } else if cfg.apps.is_empty() {
+                push_event(
+                    events,
+                    "info",
+                    "Scan complete — no supported broadcast apps found on this system (use Add Application for custom tools)",
+                );
+            } else {
+                push_event(
+                    events,
+                    "info",
+                    "Scan complete — all detected broadcast apps are already in your list",
+                );
+            }
         }
         ControlCommand::ClearEvents => {
             events.clear();
@@ -1522,6 +1605,7 @@ fn publish_ui_snapshot(
     dante_bypassed_frames: u64,
     detected_nics: &[DetectedInterface],
     running_procs: &RunningProcessSnapshot,
+    installed_apps: &mut InstalledAppIndex,
     events: &VecDeque<EventLogEntry>,
     now: Instant,
 ) {
@@ -1665,11 +1749,8 @@ fn publish_ui_snapshot(
             let exe_path = running_procs
                 .path_for_exe(&a.exe_name)
                 .map(str::to_string)
-                .or_else(|| crate::app_icons::resolve_installed_exe_path(&a.exe_name))
+                .or_else(|| installed_apps.resolve_exe_path(&a.exe_name, Some(&a.display_name)))
                 .unwrap_or_default();
-            let is_preset = PRESET_EXES
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(&a.exe_name));
             AppViewModel {
                 display_name: a.display_name.clone(),
                 exe_name: a.exe_name.clone(),
@@ -1678,7 +1759,7 @@ fn publish_ui_snapshot(
                 tunneled: a.tunneled,
                 running: !pids.is_empty(),
                 pid_count: pids.len(),
-                is_preset,
+                is_preset: false,
             }
         })
         .collect();

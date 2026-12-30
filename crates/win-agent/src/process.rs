@@ -185,6 +185,12 @@ mod tests {
         let cfg = AgentConfig::default();
         let mut rules = cfg.apps.clone();
         rules.push(AppRuleConfig {
+            display_name: "vMix".into(),
+            exe_name: "vMix64.exe".into(),
+            tunneled: true,
+            category: "Video Production".into(),
+        });
+        rules.push(AppRuleConfig {
             display_name: "DVS".into(),
             exe_name: "DanteVirtualSoundcard.exe".into(),
             tunneled: true,

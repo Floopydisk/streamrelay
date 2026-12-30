@@ -84,6 +84,20 @@ fn test_agent_config(
             tier: "tier1".into(),
         },
     ];
+    cfg.apps = vec![
+        win_agent::state::AppRuleConfig {
+            display_name: "vMix".into(),
+            exe_name: "vMix64.exe".into(),
+            tunneled: true,
+            category: "Video Production".into(),
+        },
+        win_agent::state::AppRuleConfig {
+            display_name: "Mixlr".into(),
+            exe_name: "Mixlr.exe".into(),
+            tunneled: true,
+            category: "Live Audio".into(),
+        },
+    ];
     cfg
 }
 

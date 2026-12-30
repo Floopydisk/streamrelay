@@ -258,9 +258,9 @@ fn main() -> Result<()> {
     }
 
     let ui = MainWindow::new()?;
-    wire_ui_callbacks(&ui, cmd_tx);
-
     let models = Rc::new(RefCell::new(PersistentUiModels::attach(&ui)));
+    wire_ui_callbacks(&ui, cmd_tx, Rc::clone(&models));
+
     let ui_weak = ui.as_weak();
     let mut snap_rx = state.subscribe_snapshots();
     let mut bridge_shutdown = shutdown_rx.clone();
@@ -312,7 +312,11 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn wire_ui_callbacks(ui: &MainWindow, cmd_tx: mpsc::Sender<ControlCommand>) {
+fn wire_ui_callbacks(
+    ui: &MainWindow,
+    cmd_tx: mpsc::Sender<ControlCommand>,
+    models: Rc<RefCell<PersistentUiModels>>,
+) {
     let logic = ui.global::<Logic>();
 
     {
@@ -492,8 +496,18 @@ fn wire_ui_callbacks(ui: &MainWindow, cmd_tx: mpsc::Sender<ControlCommand>) {
     }
     {
         let tx = cmd_tx.clone();
+        let m = Rc::clone(&models);
         logic.on_refresh_processes(move || {
+            m.borrow_mut().icon_cache.clear_misses();
             let _ = tx.try_send(ControlCommand::RefreshProcesses);
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        let m = Rc::clone(&models);
+        logic.on_scan_installed_apps(move || {
+            m.borrow_mut().icon_cache.clear_misses();
+            let _ = tx.try_send(ControlCommand::ScanInstalledApps);
         });
     }
     {
@@ -671,20 +685,6 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, models: &mut Persi
         .apps
         .iter()
         .map(|a| {
-            let lower = a.exe_name.to_ascii_lowercase();
-            let icon_kind = if lower.contains("vmix") {
-                "vmix"
-            } else if lower.contains("obs") {
-                "obs"
-            } else if lower.contains("mixlr") {
-                "mixlr"
-            } else if lower.contains("sam") {
-                "sam"
-            } else if lower.contains("vlc") {
-                "vlc"
-            } else {
-                "custom"
-            };
             let native_icon = models.icon_cache.get_or_extract(&a.exe_path);
             let has_native_icon = native_icon.is_some();
             AppItem {
@@ -692,7 +692,7 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, models: &mut Persi
                 exe_name: a.exe_name.clone().into(),
                 exe_path: a.exe_path.clone().into(),
                 category: a.category.clone().into(),
-                icon_kind: icon_kind.into(),
+                icon_kind: "custom".into(),
                 native_icon: native_icon.unwrap_or_default(),
                 has_native_icon,
                 tunneled: a.tunneled,

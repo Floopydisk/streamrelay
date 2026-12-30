@@ -62,10 +62,26 @@ try {
     $OutExe = Join-Path $DistDir "StreamBond-Setup-$Version-x64.exe"
     Copy-Item -Force $SetupBuilt $OutExe
 
-    Write-Host "==> [3/3] Verifying embedded installer payload..." -ForegroundColor Green
+    Write-Host "==> [3/3] Verifying embedded installer payload and Windows PE icons..." -ForegroundColor Green
     $verifyProc = Start-Process -FilePath $OutExe -ArgumentList "--verify-payload" -Wait -PassThru
     if ($verifyProc.ExitCode -ne 0) {
         throw "Embedded payload verification failed with exit code $($verifyProc.ExitCode)!"
+    }
+
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class IconCheck {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint ExtractIconEx(string lpszFile, int nIconIndex, IntPtr[] phiconLarge, IntPtr[] phiconSmall, uint nIcons);
+}
+"@ -ErrorAction SilentlyContinue
+    foreach ($binPath in @($AgentExe, $OutExe)) {
+        $iconCount = [IconCheck]::ExtractIconEx($binPath, -1, $null, $null, 0)
+        if ($iconCount -lt 1) {
+            throw "Embedded Windows app icon missing in $binPath (ExtractIconEx returned $iconCount)!"
+        }
+        Write-Host "    Verified embedded PE icon ($iconCount icon group) in $(Split-Path -Leaf $binPath)" -ForegroundColor DarkGray
     }
 
     $OutMb = [math]::Round((Get-Item $OutExe).Length / 1MB, 2)

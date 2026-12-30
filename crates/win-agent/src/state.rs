@@ -220,32 +220,8 @@ impl Default for AgentConfig {
                     priority: 2,
                 },
             ],
-            apps: vec![
-                AppRuleConfig {
-                    display_name: "vMix".into(),
-                    exe_name: "vMix64.exe".into(),
-                    tunneled: true,
-                    category: "Video · Castr (YT/FB/X/TG)".into(),
-                },
-                AppRuleConfig {
-                    display_name: "OBS Studio".into(),
-                    exe_name: "obs64.exe".into(),
-                    tunneled: true,
-                    category: "Video · Castr (IG/TikTok)".into(),
-                },
-                AppRuleConfig {
-                    display_name: "Mixlr".into(),
-                    exe_name: "Mixlr.exe".into(),
-                    tunneled: true,
-                    category: "Audio · Live Radio".into(),
-                },
-                AppRuleConfig {
-                    display_name: "SAM Broadcaster".into(),
-                    exe_name: "SAMBC.exe".into(),
-                    tunneled: true,
-                    category: "Audio · Broadcast Automation".into(),
-                },
-            ],
+            // Populated dynamically on startup by scanning actually installed/running broadcast apps on this machine
+            apps: vec![],
         }
     }
 }
@@ -351,6 +327,7 @@ pub enum ControlCommand {
     },
     RefreshInterfaces,
     RefreshProcesses,
+    ScanInstalledApps,
     ClearEvents,
     ApplyConfigFromDisk(AgentConfig),
 }

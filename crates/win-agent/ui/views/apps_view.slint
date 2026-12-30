@@ -51,6 +51,16 @@ export component AppsView inherits VerticalLayout {
                 alignment: center;
                 FluentButton {
                     has-icon: true;
+                    icon: @image-url("../icons/nav-apps.svg");
+                    label: "Scan Installed Apps";
+                    clicked => { Logic.scan-installed-apps(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                FluentButton {
+                    has-icon: true;
                     icon: @image-url("../icons/refresh.svg");
                     label: "Refresh PIDs";
                     clicked => { Logic.refresh-processes(); }
@@ -245,6 +255,59 @@ export component AppsView inherits VerticalLayout {
     FluentCard {
         VerticalLayout {
             spacing: 0px;
+
+            if AppData.apps.length == 0 : VerticalLayout {
+                padding: 28px;
+                spacing: 10px;
+                alignment: center;
+
+                HorizontalLayout {
+                    alignment: center;
+                    Image {
+                        source: @image-url("../icons/app-generic.svg");
+                        width: 28px;
+                        height: 28px;
+                        colorize: Theme.text-tertiary;
+                    }
+                }
+
+                Text {
+                    text: "No broadcast applications configured yet";
+                    font-size: Theme.font-body-large;
+                    font-weight: 600;
+                    color: Theme.text-primary;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: "Scan this PC to automatically detect installed tools (vMix, OBS Studio, Mixlr, EasyWorship, ProPresenter, SAM Broadcaster, etc.) or add any custom executable.";
+                    font-size: Theme.font-caption;
+                    color: Theme.text-secondary;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    padding-top: 4px;
+                    spacing: 8px;
+                    alignment: center;
+
+                    FluentButton {
+                        variant: "accent";
+                        has-icon: true;
+                        icon: @image-url("../icons/nav-apps.svg");
+                        label: "Scan Installed Apps";
+                        clicked => { Logic.scan-installed-apps(); }
+                    }
+
+                    FluentButton {
+                        has-icon: true;
+                        icon: @image-url("../icons/plus.svg");
+                        label: "Add Application";
+                        clicked => { root.show-add-app = true; }
+                    }
+                }
+            }
 
             for app[idx] in AppData.apps : VerticalLayout {
                 if idx > 0 : Rectangle {

@@ -309,6 +309,45 @@ export component OverviewView inherits VerticalLayout {
                 VerticalLayout {
                     spacing: 0px;
 
+                    if AppData.apps.length == 0 : VerticalLayout {
+                        padding: 20px;
+                        spacing: 8px;
+                        alignment: center;
+
+                        Text {
+                            text: "No broadcast apps detected on this PC";
+                            font-size: Theme.font-body;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: "Scan for installed apps like vMix, OBS, Mixlr, or EasyWorship, or add a custom executable.";
+                            font-size: Theme.font-caption;
+                            color: Theme.text-secondary;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            padding-top: 2px;
+                            spacing: 8px;
+                            alignment: center;
+                            FluentButton {
+                                compact: true;
+                                variant: "accent";
+                                label: "Scan Installed Apps";
+                                clicked => { Logic.scan-installed-apps(); }
+                            }
+                            FluentButton {
+                                compact: true;
+                                label: "Manage apps";
+                                clicked => { root.navigate("apps"); }
+                            }
+                        }
+                    }
+
                     for app[idx] in AppData.apps : VerticalLayout {
                         if idx > 0 : Rectangle {
                             height: 1px;
@@ -538,6 +577,37 @@ export component OverviewView inherits VerticalLayout {
         FluentCard {
             VerticalLayout {
                 spacing: 0px;
+
+                if AppData.apps.length == 0 : VerticalLayout {
+                    padding: 18px;
+                    spacing: 8px;
+                    alignment: center;
+
+                    Text {
+                        text: "No broadcast apps detected on this PC";
+                        font-size: Theme.font-body;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        horizontal-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: center;
+                        FluentButton {
+                            compact: true;
+                            variant: "accent";
+                            label: "Scan Installed Apps";
+                            clicked => { Logic.scan-installed-apps(); }
+                        }
+                        FluentButton {
+                            compact: true;
+                            label: "Manage apps";
+                            clicked => { root.navigate("apps"); }
+                        }
+                    }
+                }
+
                 for app[idx] in AppData.apps : VerticalLayout {
                     if idx > 0 : Rectangle { height: 1px; background: Theme.divider; }
                     HorizontalLayout {
