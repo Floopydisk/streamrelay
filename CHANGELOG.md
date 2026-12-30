@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.2](https://github.com/Floopydisk/streamrelay/compare/v0.1.1...v0.1.2) (2026-12-30)
+
+
+### Features
+
+* **relay:** add native Windows Service support and file watcher for hot-reloads ([ece5fee](https://github.com/Floopydisk/streamrelay/commit/ece5feebfcd385715201b19d48122153d5ce201b))
+
+
+### Bug Fixes
+
+* **ci:** resolve release build dependency issue ([3efbb21](https://github.com/Floopydisk/streamrelay/commit/3efbb21168119c0e170c9c81f8145a94fc060633))
+
 ## [0.1.1](https://github.com/Floopydisk/streamrelay/compare/v0.1.0...v0.1.1) (2026-12-30)
 
 

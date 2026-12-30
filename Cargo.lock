@@ -2643,11 +2643,12 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "linux-relay"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "notify",
  "proto",
  "serde",
  "socket2",
@@ -2655,6 +2656,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3693,7 +3695,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proto"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -4441,7 +4443,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "steering"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde",
  "tracing",
@@ -5512,7 +5514,7 @@ dependencies = [
 
 [[package]]
 name = "win-agent"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5538,7 +5540,7 @@ dependencies = [
 
 [[package]]
 name = "win-installer"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -5546,6 +5548,7 @@ dependencies = [
  "flate2",
  "slint",
  "slint-build",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

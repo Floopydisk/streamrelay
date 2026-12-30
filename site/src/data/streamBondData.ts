@@ -72,7 +72,7 @@ export interface FaqItem {
 
 export const REPO_URL = 'https://github.com/Floopydisk/streamrelay';
 export const RELEASES_URL = 'https://github.com/Floopydisk/streamrelay/releases/latest';
-const FALLBACK_VERSION = '0.1.1'; // x-release-please-version
+const FALLBACK_VERSION = '0.1.2'; // x-release-please-version
 export const VERSION_NUM =
   typeof __APP_VERSION__ === 'string' && __APP_VERSION__.length > 0
     ? __APP_VERSION__
