@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="mixlrBg" x1="4" y1="4" x2="44" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ef3b3a"/>
+      <stop offset="100%" stop-color="#b91c2c"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="44" height="44" rx="11" fill="url(#mixlrBg)"/>
+  <!-- Iconic Mixlr bold white M / live audio equalizer mark -->
+  <path d="M11 33V15H16.2L24 25.4L31.8 15H37V33H32V22.4L24 32.2L16 22.4V33H11Z" fill="#ffffff"/>
+  <rect x="22.3" y="10.5" width="3.4" height="6.5" rx="1.7" fill="#fecaca"/>
+</svg>

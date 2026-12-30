@@ -66,7 +66,7 @@ pub struct ExclusionConfig {
     pub local_lan_cidrs: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngestConfig {
     pub stream_id: u32,
     pub name: String,
@@ -270,6 +270,10 @@ pub enum ControlCommand {
     RemoveWanLink {
         wan_id: String,
     },
+    ReorderWan {
+        wan_id: String,
+        move_up: bool,
+    },
     ToggleWanEnabled {
         wan_id: String,
         enabled: bool,
@@ -285,6 +289,13 @@ pub enum ControlCommand {
     },
     UpdateRelayEndpoint {
         endpoint: String,
+    },
+    UpdatePolicyThresholds {
+        loss_failover_pct: f64,
+        rtt_failover_ms: f64,
+        missed_probes_down: u32,
+        recovery_stability_secs: u64,
+        tier2_max_kbps: u64,
     },
     RefreshInterfaces,
     RefreshProcesses,
@@ -306,6 +317,7 @@ pub struct WanViewModel {
     pub name: String,
     pub interface_name: String,
     pub local_ip: String,
+    pub effective_bind_ip: String,
     pub enabled: bool,
     pub is_configured_primary: bool,
     pub is_configured_secondary: bool,
@@ -315,13 +327,30 @@ pub struct WanViewModel {
     pub jitter_ms: f64,
     pub loss_pct: f64,
     pub outbound_kbps: f64,
+    pub inbound_kbps: f64,
     pub quality_score: f64,
+    pub probes_sent: u64,
+    pub probes_acked: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct IngestViewModel {
+    pub stream_id: u32,
+    pub name: String,
+    pub protocol: String,
+    pub listen_addr: String,
+    pub app_exe: String,
+    pub is_tier1: bool,
+    pub active_wan: String,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
 }
 
 #[derive(Debug, Clone)]
 pub struct AppViewModel {
     pub display_name: String,
     pub exe_name: String,
+    pub exe_path: String,
     pub category: String,
     pub tunneled: bool,
     pub running: bool,
@@ -349,6 +378,9 @@ impl EventLogEntry {
 #[derive(Debug, Clone, Default)]
 pub struct LiveSnapshot {
     pub relay_endpoint: String,
+    pub relay_connected: bool,
+    pub system_status_label: String,
+    pub system_status_tone: String,
     pub steering_mode: SteeringMode,
     pub in_failover: bool,
     pub primary_wan_label: String,
@@ -357,9 +389,20 @@ pub struct LiveSnapshot {
     pub recovery_countdown_secs: Option<u64>,
     pub dante_excluded_interfaces: usize,
     pub dante_excluded_processes: usize,
+    pub dante_processes_list: Vec<String>,
+    pub dante_ports_list: Vec<u16>,
+    pub local_lan_cidrs_list: Vec<String>,
+    pub dante_bypassed_frames: u64,
+    pub policy_loss_failover_pct: f64,
+    pub policy_rtt_failover_ms: f64,
+    pub policy_missed_probes_down: u32,
+    pub policy_recovery_stability_secs: u64,
+    pub policy_tier2_max_kbps: u64,
     pub config_revision: u64,
     pub total_outbound_kbps: f64,
+    pub total_inbound_kbps: f64,
     pub wans: Vec<WanViewModel>,
+    pub ingests: Vec<IngestViewModel>,
     pub detected_nics: Vec<DetectedInterface>,
     pub apps: Vec<AppViewModel>,
     pub running_candidates: Vec<String>,
@@ -402,7 +445,9 @@ impl RuntimeState {
     pub fn swap_config(&self, next: AgentConfig, persist: bool) -> Result<u64> {
         if persist {
             if let Some(parent) = self.config_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
             }
             let rendered = toml::to_string_pretty(&next).context("serializing win-agent.toml")?;
             self.last_self_write_ms

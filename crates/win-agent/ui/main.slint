@@ -27,8 +27,11 @@ export struct NicCandidate {
 export struct AppItem {
     display-name: string,
     exe-name: string,
+    exe-path: string,
     category: string,
-    icon-kind: string, // "vmix" | "obs" | "mixlr" | "sam" | "custom"
+    icon-kind: string, // "vmix" | "obs" | "mixlr" | "sam" | "vlc" | "custom"
+    native-icon: image,
+    has-native-icon: bool,
     tunneled: bool,
     running: bool,
     pid-count: int,
@@ -41,18 +44,32 @@ export struct EventItem {
     message: string,
 }
 
+export struct IngestItem {
+    stream-id: int,
+    name: string,
+    protocol: string,
+    listen-addr: string,
+    app-exe: string,
+    is-tier1: bool,
+    active-wan: string,
+    tx-packets: int,
+    rx-packets: int,
+}
+
 export global Theme {
     in-out property <bool> dark: true;
 
-    out property <color> canvas: dark ? #070b10 : #eef3f8;
-    out property <color> glass-panel: dark ? #0e151ee8 : #ffffffef;
-    out property <color> glass-card: dark ? #121b26e0 : #f8fafef5;
-    out property <color> glass-sub: dark ? #0b1118d8 : #f1f5f9f0;
-    out property <color> glass-hover: dark ? #192534f0 : #e8eff7;
+    out property <color> canvas: dark ? #060a0e : #edf2f7;
+    out property <color> rail-bg: dark ? #0b1118e8 : #fffffff0;
+    out property <color> glass-bar: dark ? #0d141ce8 : #fffffff2;
+    out property <color> glass-panel: dark ? #0c131be4 : #fffffff4;
+    out property <color> glass-card: dark ? #101821eb : #f8fafcf8;
+    out property <color> glass-sub: dark ? #0a1017e2 : #f1f5f9f4;
+    out property <color> glass-hover: dark ? #182330f2 : #e6eef7;
 
-    out property <color> border: dark ? #ffffff16 : #cbd5e1;
+    out property <color> border: dark ? #ffffff15 : #cbd5e1;
     out property <color> border-strong: dark ? #ffffff28 : #94a3b8;
-    out property <color> divider: dark ? #ffffff14 : #e2e8f0;
+    out property <color> divider: dark ? #ffffff12 : #e2e8f0;
 
     out property <color> text-primary: dark ? #f1f5f9 : #0f172a;
     out property <color> text-secondary: dark ? #94a3b8 : #475569;
@@ -60,71 +77,130 @@ export global Theme {
 
     out property <color> emerald: dark ? #22e584 : #159957;
     out property <color> emerald-deep: dark ? #10b981 : #059669;
-    out property <color> emerald-tint: dark ? #18c97324 : #1599571a;
-    out property <color> emerald-border: dark ? #22e58466 : #15995766;
+    out property <color> emerald-tint: dark ? #15b86a24 : #1599571a;
+    out property <color> emerald-solid-tint: dark ? #0e3226 : #dcfce7;
+    out property <color> emerald-border: dark ? #22e58464 : #15995766;
 
     out property <color> cyan: dark ? #38bdf8 : #0284c7;
     out property <color> cyan-deep: dark ? #0ea5e9 : #0369a1;
     out property <color> cyan-tint: dark ? #38bdf822 : #0284c718;
-    out property <color> cyan-border: dark ? #38bdf866 : #0284c766;
+    out property <color> cyan-solid-tint: dark ? #0f2c42 : #e0f2fe;
+    out property <color> cyan-border: dark ? #38bdf864 : #0284c766;
 
     out property <color> amber: dark ? #fbbf24 : #d97706;
     out property <color> amber-tint: dark ? #f59e0b24 : #d977061a;
-    out property <color> amber-border: dark ? #f59e0b66 : #d9770666;
+    out property <color> amber-border: dark ? #f59e0b64 : #d9770666;
 
     out property <color> coral: dark ? #f87171 : #dc2626;
     out property <color> coral-tint: dark ? #ef444424 : #dc26261a;
-    out property <color> coral-border: dark ? #ef444466 : #dc262666;
+    out property <color> coral-border: dark ? #ef444464 : #dc262666;
 
     out property <color> violet: dark ? #a78bfa : #7c3aed;
     out property <color> violet-tint: dark ? #8b5cf624 : #7c3aed18;
-    out property <color> violet-border: dark ? #8b5cf660 : #7c3aed55;
+    out property <color> violet-border: dark ? #8b5cf65c : #7c3aed55;
+
+    // Card-only shadows / subtle ambient card glow
+    out property <color> card-shadow: dark ? #00000066 : #0f172a18;
+    out property <color> card-glow-emerald: dark ? #10b98126 : #10b98114;
+    out property <color> card-glow-cyan: dark ? #0ea5e924 : #0ea5e914;
+    out property <color> card-glow-amber: dark ? #f59e0b24 : #f59e0b14;
+    out property <color> card-glow-coral: dark ? #ef444426 : #ef444414;
+    out property <color> card-glow-violet: dark ? #7c3aed28 : #7c3aed14;
 }
 
 export global AppData {
-    in-out property <string> relay-endpoint: "ec2-relay.stream-bond.internal:41000";
+    in-out property <string> relay-endpoint: "127.0.0.1:41000";
+    in-out property <bool> relay-connected: true;
+    in-out property <string> system-status-label: "System Active";
+    in-out property <string> system-status-tone: "ok"; // "ok" | "warn" | "alert"
     in-out property <string> steering-mode: "split"; // "split" | "failover" | "burst"
     in-out property <bool> in-failover: false;
     in-out property <string> active-tier1-label: "Lifi";
     in-out property <string> active-tier2-label: "Platinum Index";
     in-out property <string> recovery-note: "";
     in-out property <string> total-bitrate-text: "18.4 Mbps";
+    in-out property <string> total-inbound-text: "0 kbps";
     in-out property <int> config-revision: 1;
     in-out property <int> dante-excluded-nics: 1;
     in-out property <int> dante-excluded-procs: 5;
+    in-out property <int> dante-bypassed-frames: 0;
+    in-out property <string> dante-processes-text: "DanteVirtualSoundcard.exe, DanteControlMonitor.exe, DanteController.exe, ConMon.exe, AudinateDanteService.exe";
+    in-out property <string> dante-ports-text: "319, 320, 4440, 4444, 4455, 5353, 8700, 8800, 14336, 14337";
+    in-out property <string> local-cidrs-text: "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8";
+    in-out property <string> policy-loss-failover: "4.0";
+    in-out property <string> policy-rtt-failover: "180";
+    in-out property <string> policy-missed-down: "3";
+    in-out property <string> policy-recovery-secs: "8";
+    in-out property <string> policy-tier2-kbps: "25000";
+
+    in-out property <[IngestItem]> ingests: [
+        {
+            stream-id: 1,
+            name: "vMix -> Castr (SRT/UDP)",
+            protocol: "UDP",
+            listen-addr: "127.0.0.1:19001",
+            app-exe: "vMix64.exe",
+            is-tier1: true,
+            active-wan: "Lifi",
+            tx-packets: 0,
+            rx-packets: 0,
+        },
+        {
+            stream-id: 2,
+            name: "OBS -> Castr (SRT/UDP)",
+            protocol: "UDP",
+            listen-addr: "127.0.0.1:19002",
+            app-exe: "obs64.exe",
+            is-tier1: true,
+            active-wan: "Lifi",
+            tx-packets: 0,
+            rx-packets: 0,
+        },
+        {
+            stream-id: 3,
+            name: "Mixlr / SAM Audio",
+            protocol: "TCP",
+            listen-addr: "127.0.0.1:19003",
+            app-exe: "Mixlr.exe",
+            is-tier1: true,
+            active-wan: "Lifi",
+            tx-packets: 0,
+            rx-packets: 0,
+        },
+    ];
 
     in-out property <[WanItem]> wans: [
         {
             id: "lifi",
             name: "Lifi",
-            interface-name: "Primary · Ethernet (Aurora R16 NIC 1)",
+            interface-name: "Ethernet (Aurora R16 NIC 1)",
             local-ip: "192.168.10.24",
             enabled: true,
             is-primary: true,
             is-secondary: false,
-            status-label: "PRIMARY ACTIVE",
+            status-label: "Primary Active",
             status-tone: "ok",
             rtt-text: "14.2 ms",
             jitter-text: "1.1 ms",
             loss-text: "0.0%",
             bitrate-text: "14.8 Mbps",
-            quality-score: 96.0,
+            quality-score: 94.0,
         },
         {
             id: "platinum-index",
             name: "Platinum Index",
-            interface-name: "Secondary · Ethernet 2 (USB-C 2.5GbE)",
+            interface-name: "Ethernet 2 (USB-C 2.5GbE)",
             local-ip: "192.168.20.18",
             enabled: true,
             is-primary: false,
             is-secondary: true,
-            status-label: "STANDBY · TIER 2",
+            status-label: "Standby · Tier 2",
             status-tone: "cyan",
             rtt-text: "13.6 ms",
             jitter-text: "1.4 ms",
             loss-text: "0.0%",
             bitrate-text: "3.6 Mbps",
-            quality-score: 88.0,
+            quality-score: 76.0,
         },
     ];
 
@@ -139,8 +215,10 @@ export global AppData {
         {
             display-name: "vMix",
             exe-name: "vMix64.exe",
-            category: "Video · Castr (YouTube / FB / X / TG)",
+            exe-path: "C:\\Program Files (x86)\\vMix\\vMix64.exe",
+            category: "Video · Castr (YT/FB/X/TG)",
             icon-kind: "vmix",
+            has-native-icon: false,
             tunneled: true,
             running: true,
             pid-count: 1,
@@ -149,8 +227,10 @@ export global AppData {
         {
             display-name: "OBS Studio",
             exe-name: "obs64.exe",
-            category: "Video · Castr (Instagram / TikTok)",
+            exe-path: "C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe",
+            category: "Video · Castr (IG/TikTok)",
             icon-kind: "obs",
+            has-native-icon: false,
             tunneled: true,
             running: true,
             pid-count: 1,
@@ -159,8 +239,10 @@ export global AppData {
         {
             display-name: "Mixlr",
             exe-name: "Mixlr.exe",
-            category: "Audio · Live Radio Broadcast",
+            exe-path: "C:\\Users\\Studio\\AppData\\Local\\Programs\\Mixlr\\Mixlr.exe",
+            category: "Audio · Live Radio",
             icon-kind: "mixlr",
+            has-native-icon: false,
             tunneled: true,
             running: false,
             pid-count: 0,
@@ -169,8 +251,10 @@ export global AppData {
         {
             display-name: "SAM Broadcaster",
             exe-name: "SAMBC.exe",
+            exe-path: "C:\\Program Files (x86)\\SpacialAudio\\SAMBC\\SAMBC.exe",
             category: "Audio · Broadcast Automation",
             icon-kind: "sam",
+            has-native-icon: false,
             tunneled: true,
             running: false,
             pid-count: 0,
@@ -182,6 +266,7 @@ export global AppData {
         "chrome.exe",
         "Zoom.exe",
         "Discord.exe",
+        "vlc.exe",
         "ffmpeg.exe",
     ];
 
@@ -198,16 +283,19 @@ export global Logic {
     callback remove-app-rule(string);
     callback add-wan-link(string, string, string);
     callback remove-wan-link(string);
+    callback reorder-wan(string, bool);
     callback toggle-wan-enabled(string, bool);
     callback set-primary-wan(string);
     callback set-secondary-wan(string);
     callback set-steering-mode(string);
     callback update-relay-endpoint(string);
+    callback update-policy-thresholds(string, string, string, string, string);
     callback refresh-interfaces();
     callback refresh-processes();
     callback clear-events();
 }
 
+// Clean flat status pill (no glow, no animation)
 component StatusPill inherits Rectangle {
     in property <string> label;
     in property <color> fg;
@@ -241,15 +329,15 @@ component StatusPill inherits Rectangle {
 
         Text {
             text: root.label;
-            font-size: 0.64rem;
-            font-weight: 700;
-            letter-spacing: 0.35px;
+            font-size: 0.66rem;
+            font-weight: 600;
             color: root.fg;
             vertical-alignment: center;
         }
     }
 }
 
+// Clean flat text input (no glow, no animation)
 component StudioInput inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder: "";
@@ -258,11 +346,9 @@ component StudioInput inherits Rectangle {
     height: 30px;
     border-radius: 8px;
     border-width: 1px;
-    border-color: inp.has-focus ? Theme.cyan : Theme.border;
+    border-color: inp.has-focus ? Theme.cyan-border : Theme.border;
     background: Theme.glass-sub;
     clip: true;
-
-    animate border-color { duration: 150ms; }
 
     HorizontalLayout {
         padding-left: 10px;
@@ -299,7 +385,8 @@ component StudioInput inherits Rectangle {
     }
 }
 
-component GlassPillButton inherits Rectangle {
+// Clean flat pill button (no glow, no animation)
+component FlatPillButton inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
     in property <bool> show-star: false;
@@ -310,14 +397,11 @@ component GlassPillButton inherits Rectangle {
 
     horizontal-stretch: 0;
     vertical-stretch: 0;
-    height: 28px;
-    border-radius: 8px;
+    height: 27px;
+    border-radius: 7px;
     border-width: 1px;
     border-color: root.active ? root.active-border : (ta.has-hover ? Theme.border-strong : Theme.border);
     background: root.active ? root.active-bg : (ta.has-hover ? Theme.glass-hover : Theme.glass-sub);
-
-    animate background { duration: 150ms; }
-    animate border-color { duration: 150ms; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -342,18 +426,21 @@ component GlassPillButton inherits Rectangle {
 
         Text {
             text: root.label;
-            font-size: 0.72rem;
-            font-weight: root.active ? 700 : 500;
+            font-size: 0.71rem;
+            font-weight: root.active ? 600 : 500;
             color: root.active ? root.active-fg : Theme.text-secondary;
             vertical-alignment: center;
         }
     }
 }
 
-component GlowActionButton inherits Rectangle {
+// Clean flat action button (no glow, no animation)
+component ActionButton inherits Rectangle {
     in property <image> icon;
+    in property <bool> has-icon: true;
+    in property <bool> show-chevron: false;
     in property <string> label: "";
-    in property <bool> emerald-cta: false;
+    in property <string> tone: "neutral"; // "neutral" | "emerald" | "cyan" | "violet"
     callback clicked();
 
     horizontal-stretch: 0;
@@ -361,15 +448,16 @@ component GlowActionButton inherits Rectangle {
     height: 30px;
     border-radius: 8px;
     border-width: 1px;
-    border-color: root.emerald-cta
-        ? Theme.emerald-border
+    border-color:
+        tone == "emerald" ? Theme.emerald-border
+        : tone == "cyan" ? Theme.cyan-border
+        : tone == "violet" ? Theme.violet-border
         : (ta.has-hover ? Theme.border-strong : Theme.border);
-    background: root.emerald-cta
-        ? (ta.has-hover ? #1ed87e3a : #16b86a26)
+    background:
+        tone == "emerald" ? (ta.has-hover ? #154534 : Theme.emerald-solid-tint)
+        : tone == "cyan" ? (ta.has-hover ? #143b57 : Theme.cyan-solid-tint)
+        : tone == "violet" ? (ta.has-hover ? #2e1f54 : Theme.violet-tint)
         : (ta.has-hover ? Theme.glass-hover : Theme.glass-card);
-
-    animate background { duration: 150ms; }
-    animate border-color { duration: 150ms; }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -377,58 +465,101 @@ component GlowActionButton inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 11px;
-        padding-right: 11px;
+        padding-left: root.label == "" ? 8px : 11px;
+        padding-right: root.label == "" ? 8px : 11px;
         spacing: 6px;
         alignment: center;
 
-        VerticalLayout {
+        if root.has-icon : VerticalLayout {
             alignment: center;
             Image {
                 source: root.icon;
                 width: 13px;
                 height: 13px;
-                colorize: root.emerald-cta ? Theme.emerald : Theme.text-secondary;
+                colorize:
+                    root.tone == "emerald" ? Theme.emerald
+                    : root.tone == "cyan" ? Theme.cyan
+                    : root.tone == "violet" ? Theme.violet
+                    : Theme.text-secondary;
             }
         }
 
         if root.label != "" : Text {
             text: root.label;
-            font-size: 0.74rem;
+            font-size: 0.73rem;
             font-weight: 600;
-            color: root.emerald-cta ? Theme.emerald : Theme.text-primary;
+            color:
+                root.tone == "emerald" ? Theme.emerald
+                : root.tone == "cyan" ? Theme.cyan
+                : root.tone == "violet" ? Theme.violet
+                : Theme.text-primary;
             vertical-alignment: center;
+        }
+
+        if root.show-chevron : VerticalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("icons/chevron-down.svg");
+                width: 11px;
+                height: 11px;
+                colorize: Theme.text-muted;
+            }
         }
     }
 }
 
-component LuminousSwitch inherits Rectangle {
+// Clean flat icon button for header / card toolbar (no glow, no animation)
+component SquareIconButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> active: false;
+    in property <color> active-fg: Theme.emerald;
+    in property <color> active-bg: Theme.emerald-solid-tint;
+    in property <color> active-border: Theme.emerald-border;
+    callback clicked();
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.active ? root.active-border : (ta.has-hover ? Theme.border-strong : Theme.border);
+    background: root.active ? root.active-bg : (ta.has-hover ? Theme.glass-hover : Theme.glass-card);
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Image {
+        source: root.icon;
+        width: 15px;
+        height: 15px;
+        colorize: root.active ? root.active-fg : Theme.text-secondary;
+    }
+}
+
+// Clean flat toggle switch (no glow, no animation)
+component StudioSwitch inherits Rectangle {
     in property <bool> checked: false;
     callback toggled(bool);
 
     horizontal-stretch: 0;
     vertical-stretch: 0;
-    width: 44px;
-    height: 24px;
-    border-radius: 12px;
+    width: 42px;
+    height: 22px;
+    border-radius: 11px;
     border-width: 1px;
-    border-color: root.checked ? Theme.emerald : Theme.border-strong;
-    background: root.checked
-        ? @linear-gradient(90deg, #10b981 0%, #22e584 100%)
-        : Theme.glass-sub;
-
-    animate border-color { duration: 160ms; }
+    border-color: root.checked ? Theme.emerald-deep : Theme.border-strong;
+    background: root.checked ? #15c970 : Theme.glass-sub;
 
     Rectangle {
-        width: 18px;
-        height: 18px;
+        width: 16px;
+        height: 16px;
         y: 3px;
         x: root.checked ? 23px : 3px;
-        border-radius: 9px;
+        border-radius: 8px;
         background: root.checked ? #ffffff : Theme.text-muted;
-
-        animate x { duration: 160ms; easing: ease-out-quad; }
-        animate background { duration: 160ms; }
     }
 
     TouchArea {
@@ -437,48 +568,69 @@ component LuminousSwitch inherits Rectangle {
     }
 }
 
-component AppIconTile inherits Rectangle {
+// Renders actual Windows .exe icon when extracted, or authentic brand logo SVG fallback (no glow, no animation)
+component ActualAppIcon inherits Rectangle {
     in property <string> kind: "custom";
+    in property <image> native-icon;
+    in property <bool> has-native-icon: false;
 
     horizontal-stretch: 0;
     vertical-stretch: 0;
     width: 36px;
     height: 36px;
-    border-radius: 9px;
-    border-width: 1px;
-    border-color:
-        kind == "vmix" ? #f9731655
-        : kind == "obs" ? #38bdf844
-        : kind == "mixlr" ? #3b82f655
-        : kind == "sam" ? #eab30855
-        : Theme.border;
-    background:
-        kind == "vmix" ? @linear-gradient(135deg, #f9731630 0%, #ea580c18 100%)
-        : kind == "obs" ? @linear-gradient(135deg, #38bdf828 0%, #0f172a40 100%)
-        : kind == "mixlr" ? @linear-gradient(135deg, #3b82f630 0%, #1d4ed818 100%)
-        : kind == "sam" ? @linear-gradient(135deg, #eab30830 0%, #ca8a0418 100%)
-        : Theme.glass-sub;
+    border-radius: 8px;
 
-    Image {
-        width: 18px;
-        height: 18px;
+    if root.has-native-icon : Image {
+        width: 32px;
+        height: 32px;
+        source: root.native-icon;
+        image-fit: contain;
+    }
+
+    if !root.has-native-icon : Image {
+        width: 34px;
+        height: 34px;
         source:
-            root.kind == "vmix" ? @image-url("icons/app-video.svg")
+            root.kind == "vmix" ? @image-url("icons/app-vmix.svg")
             : root.kind == "obs" ? @image-url("icons/app-obs.svg")
-            : root.kind == "mixlr" ? @image-url("icons/app-audio.svg")
-            : root.kind == "sam" ? @image-url("icons/signal.svg")
+            : root.kind == "mixlr" ? @image-url("icons/app-mixlr.svg")
+            : root.kind == "sam" ? @image-url("icons/app-sam.svg")
+            : root.kind == "vlc" ? @image-url("icons/app-vlc.svg")
             : @image-url("icons/app-generic.svg");
-        colorize:
-            root.kind == "vmix" ? (Theme.dark ? #fb923c : #ea580c)
-            : root.kind == "obs" ? (Theme.dark ? #e2e8f0 : #0f172a)
-            : root.kind == "mixlr" ? (Theme.dark ? #60a5fa : #2563eb)
-            : root.kind == "sam" ? (Theme.dark ? #facc15 : #ca8a04)
-            : Theme.text-secondary;
+        image-fit: contain;
     }
 }
 
+// Left vertical navigation rail button (no glow, no animation)
+component NavRailItem inherits Rectangle {
+    in property <image> icon;
+    in property <bool> active: false;
+    callback clicked();
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    background: root.active ? #12b86a : (ta.has-hover ? Theme.glass-hover : transparent);
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Image {
+        source: root.icon;
+        width: 17px;
+        height: 17px;
+        colorize: root.active ? #ffffff : (ta.has-hover ? Theme.text-primary : Theme.text-muted);
+    }
+}
+
+// WAN Channel Card — subtle card-level glow allowed ONLY on the card itself
 component WanChannelCard inherits Rectangle {
     in property <WanItem> item;
+    property <bool> show-menu: false;
 
     property <color> tone-color:
         item.status-tone == "ok" ? Theme.emerald
@@ -505,25 +657,32 @@ component WanChannelCard inherits Rectangle {
     border-radius: 13px;
     border-width: 1px;
     border-color: root.tone-border;
+    drop-shadow-blur: 16px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color:
+        item.status-tone == "ok" ? Theme.card-glow-emerald
+        : item.status-tone == "cyan" ? Theme.card-glow-cyan
+        : item.status-tone == "warn" ? Theme.card-glow-amber
+        : item.status-tone == "alert" ? Theme.card-glow-coral
+        : Theme.card-shadow;
     background: Theme.dark
         ? (item.status-tone == "ok"
-            ? @linear-gradient(135deg, #0d2621cc 0%, #0e1720e8 55%, #0c131cf2 100%)
+            ? @linear-gradient(135deg, #0d2721d4 0%, #0d161ee8 52%, #0a1118f2 100%)
             : item.status-tone == "cyan"
-            ? @linear-gradient(135deg, #0d2133cc 0%, #0e1621e8 55%, #0c131cf2 100%)
+            ? @linear-gradient(135deg, #0c2135d4 0%, #0d1520e8 52%, #0a1118f2 100%)
             : item.status-tone == "warn"
-            ? @linear-gradient(135deg, #2b200ecc 0%, #14171ee8 60%, #0d1219f2 100%)
+            ? @linear-gradient(135deg, #2b1f0ed4 0%, #14161de8 56%, #0b1016f2 100%)
             : item.status-tone == "alert"
-            ? @linear-gradient(135deg, #2d1216cc 0%, #15141be8 60%, #0d1219f2 100%)
+            ? @linear-gradient(135deg, #2d1216d4 0%, #15141ae8 56%, #0b1016f2 100%)
             : Theme.glass-card)
         : Theme.glass-card;
-    clip: true;
 
     VerticalLayout {
-        padding: 14px;
-        spacing: 12px;
+        padding: 13px;
+        spacing: 10px;
         alignment: start;
 
-        // Top row: Glowing dot + ISP identity + status pill
+        // Top row: dot + ISP identity + status pill
         HorizontalLayout {
             spacing: 10px;
             alignment: space-between;
@@ -533,11 +692,12 @@ component WanChannelCard inherits Rectangle {
                 alignment: start;
 
                 VerticalLayout {
-                    alignment: center;
+                    alignment: start;
+                    padding-top: 5px;
                     Rectangle {
-                        width: 10px;
-                        height: 10px;
-                        border-radius: 5px;
+                        width: 9px;
+                        height: 9px;
+                        border-radius: 4.5px;
                         background: root.tone-color;
                     }
                 }
@@ -546,13 +706,14 @@ component WanChannelCard inherits Rectangle {
                     spacing: 2px;
                     Text {
                         text: root.item.name;
-                        font-size: 0.98rem;
+                        font-size: 0.96rem;
                         font-weight: 700;
                         color: Theme.text-primary;
                     }
                     Text {
-                        text: "\{root.item.interface-name}  ·  \{root.item.local-ip}";
-                        font-size: 0.72rem;
+                        text: (root.item.is-primary ? "Primary · " : (root.item.is-secondary ? "Secondary · " : "Standby · "))
+                            + root.item.interface-name + " · " + root.item.local-ip;
+                        font-size: 0.70rem;
                         color: Theme.text-secondary;
                         overflow: elide;
                     }
@@ -572,7 +733,7 @@ component WanChannelCard inherits Rectangle {
             }
         }
 
-        // Middle row: Clean 4-column telemetry with subtle vertical hairlines + glowing meter
+        // Telemetry row + thin bar
         VerticalLayout {
             spacing: 10px;
             alignment: start;
@@ -580,8 +741,8 @@ component WanChannelCard inherits Rectangle {
             HorizontalLayout {
                 VerticalLayout {
                     horizontal-stretch: 1;
-                    spacing: 3px;
-                    Text { text: "RTT"; font-size: 0.66rem; font-weight: 500; color: Theme.text-muted; }
+                    spacing: 2px;
+                    Text { text: "RTT"; font-size: 0.65rem; font-weight: 500; color: Theme.text-muted; }
                     Text { text: root.item.rtt-text; font-size: 0.90rem; font-weight: 700; color: Theme.text-primary; }
                 }
 
@@ -590,8 +751,8 @@ component WanChannelCard inherits Rectangle {
                 VerticalLayout {
                     horizontal-stretch: 1;
                     padding-left: 12px;
-                    spacing: 3px;
-                    Text { text: "Jitter"; font-size: 0.66rem; font-weight: 500; color: Theme.text-muted; }
+                    spacing: 2px;
+                    Text { text: "Jitter"; font-size: 0.65rem; font-weight: 500; color: Theme.text-muted; }
                     Text { text: root.item.jitter-text; font-size: 0.90rem; font-weight: 700; color: Theme.text-primary; }
                 }
 
@@ -600,8 +761,8 @@ component WanChannelCard inherits Rectangle {
                 VerticalLayout {
                     horizontal-stretch: 1;
                     padding-left: 12px;
-                    spacing: 3px;
-                    Text { text: "Loss"; font-size: 0.66rem; font-weight: 500; color: Theme.text-muted; }
+                    spacing: 2px;
+                    Text { text: "Loss"; font-size: 0.65rem; font-weight: 500; color: Theme.text-muted; }
                     Text {
                         text: root.item.loss-text;
                         font-size: 0.90rem;
@@ -615,16 +776,16 @@ component WanChannelCard inherits Rectangle {
                 VerticalLayout {
                     horizontal-stretch: 1;
                     padding-left: 12px;
-                    spacing: 3px;
-                    Text { text: "Outbound"; font-size: 0.66rem; font-weight: 500; color: Theme.text-muted; }
+                    spacing: 2px;
+                    Text { text: "Outbound"; font-size: 0.65rem; font-weight: 500; color: Theme.text-muted; }
                     Text { text: root.item.bitrate-text; font-size: 0.90rem; font-weight: 700; color: root.tone-color; }
                 }
             }
 
-            // Luminous link quality bar
+            // Crisp quality bar (no glow, no animation)
             Rectangle {
-                height: 5px;
-                border-radius: 2.5px;
+                height: 4px;
+                border-radius: 2px;
                 background: Theme.dark ? #ffffff12 : #cbd5e1;
                 clip: true;
 
@@ -633,22 +794,21 @@ component WanChannelCard inherits Rectangle {
                     y: 0px;
                     height: parent.height;
                     width: parent.width * clamp(root.item.quality-score, 0.0, 100.0) / 100.0;
-                    border-radius: 2.5px;
+                    border-radius: 2px;
                     background: item.status-tone == "ok"
-                        ? @linear-gradient(90deg, #10b981 0%, #34f59a 100%)
+                        ? @linear-gradient(90deg, #10b981 0%, #22e584 100%)
                         : item.status-tone == "cyan"
                         ? @linear-gradient(90deg, #0284c7 0%, #38bdf8 100%)
                         : root.tone-color;
-                    animate width { duration: 200ms; easing: ease-out-quad; }
                 }
             }
         }
 
-        // Bottom row: Primary Channel / Secondary Role + Enabled + Remove
+        // Bottom controls row matching reference layout
         HorizontalLayout {
             spacing: 7px;
 
-            GlassPillButton {
+            FlatPillButton {
                 label: "Primary Channel";
                 show-star: root.item.is-primary;
                 active: root.item.is-primary;
@@ -658,7 +818,7 @@ component WanChannelCard inherits Rectangle {
                 clicked => { Logic.set-primary-wan(root.item.id); }
             }
 
-            GlassPillButton {
+            FlatPillButton {
                 label: "Secondary Role";
                 active: root.item.is-secondary;
                 active-bg: Theme.cyan-tint;
@@ -669,7 +829,35 @@ component WanChannelCard inherits Rectangle {
 
             Rectangle { horizontal-stretch: 1; }
 
-            GlassPillButton {
+            if root.show-menu : FlatPillButton {
+                label: "Up";
+                clicked => {
+                    root.show-menu = false;
+                    Logic.reorder-wan(root.item.id, true);
+                }
+            }
+
+            if root.show-menu : FlatPillButton {
+                label: "Down";
+                clicked => {
+                    root.show-menu = false;
+                    Logic.reorder-wan(root.item.id, false);
+                }
+            }
+
+            if root.show-menu : FlatPillButton {
+                label: "Remove";
+                active: true;
+                active-bg: Theme.coral-tint;
+                active-fg: Theme.coral;
+                active-border: Theme.coral-border;
+                clicked => {
+                    root.show-menu = false;
+                    Logic.remove-wan-link(root.item.id);
+                }
+            }
+
+            FlatPillButton {
                 label: root.item.enabled ? "Enabled" : "Disabled";
                 active: root.item.enabled;
                 active-bg: Theme.glass-hover;
@@ -680,31 +868,394 @@ component WanChannelCard inherits Rectangle {
 
             Rectangle {
                 horizontal-stretch: 0;
-                width: 28px;
-                height: 28px;
-                border-radius: 8px;
+                width: 26px;
+                height: 27px;
+                border-radius: 7px;
                 border-width: 1px;
-                border-color: del-ta.has-hover ? Theme.coral-border : Theme.border;
-                background: del-ta.has-hover ? Theme.coral-tint : Theme.glass-sub;
+                border-color: root.show-menu ? Theme.border-strong : (dots-ta.has-hover ? Theme.border-strong : transparent);
+                background: root.show-menu ? Theme.glass-hover : (dots-ta.has-hover ? Theme.glass-sub : transparent);
 
-                del-ta := TouchArea {
+                dots-ta := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => { Logic.remove-wan-link(root.item.id); }
+                    clicked => { root.show-menu = !root.show-menu; }
                 }
 
                 Image {
-                    source: @image-url("icons/trash.svg");
-                    width: 13px;
-                    height: 13px;
-                    colorize: del-ta.has-hover ? Theme.coral : Theme.text-muted;
+                    source: @image-url("icons/dots-vertical.svg");
+                    width: 14px;
+                    height: 14px;
+                    colorize: root.show-menu || dots-ta.has-hover ? Theme.text-primary : Theme.text-muted;
                 }
             }
         }
     }
 }
 
+component TelemetryLogCard inherits Rectangle {
+    in property <bool> expanded: false;
+
+    vertical-stretch: 0;
+    border-radius: 15px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.glass-panel;
+    drop-shadow-blur: 14px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: Theme.card-shadow;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        alignment: start;
+
+        HorizontalLayout {
+            spacing: 7px;
+
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("icons/activity.svg");
+                    width: 15px;
+                    height: 15px;
+                    colorize: Theme.cyan;
+                }
+            }
+            Text {
+                text: "Live Failover & Telemetry Log";
+                font-size: 0.84rem;
+                font-weight: 700;
+                color: Theme.text-primary;
+                vertical-alignment: center;
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            Rectangle {
+                horizontal-stretch: 0;
+                height: 22px;
+                border-radius: 6px;
+                background: clr-ta.has-hover ? Theme.glass-hover : transparent;
+
+                clr-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { Logic.clear-events(); }
+                }
+
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    spacing: 5px;
+                    Text {
+                        text: "Clear Logs";
+                        font-size: 0.69rem;
+                        font-weight: 500;
+                        color: clr-ta.has-hover ? Theme.text-primary : Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("icons/trash.svg");
+                            width: 11px;
+                            height: 11px;
+                            colorize: clr-ta.has-hover ? Theme.coral : Theme.text-muted;
+                        }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: root.expanded ? 9px : 6px;
+            alignment: start;
+
+            for ev[idx] in AppData.events : HorizontalLayout {
+                if root.expanded || idx < 6 : HorizontalLayout {
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        alignment: start;
+                        padding-top: 5px;
+                        Rectangle {
+                            horizontal-stretch: 0;
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background:
+                                ev.severity == "ok" ? Theme.emerald
+                                : ev.severity == "warn" ? Theme.amber
+                                : ev.severity == "alert" ? Theme.coral
+                                : Theme.cyan;
+                        }
+                    }
+
+                    Text {
+                        text: ev.severity == "ok" ? "Active"
+                            : ev.severity == "warn" ? "Warning"
+                            : ev.severity == "alert" ? "Failover"
+                            : "Notice";
+                        font-size: 0.72rem;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                        width: 48px;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "—  \{ev.message}";
+                        font-size: 0.72rem;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: ev.timestamp;
+                        font-size: 0.68rem;
+                        color: Theme.text-muted;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component DanteIsolationCard inherits Rectangle {
+    callback inspect-clicked();
+
+    vertical-stretch: 0;
+    border-radius: 15px;
+    border-width: 1px;
+    border-color: Theme.violet-border;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: Theme.card-glow-violet;
+    background: Theme.dark
+        ? @linear-gradient(135deg, #1b1332e0 0%, #101420ee 56%, #0c1018f4 100%)
+        : Theme.glass-panel;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 13px;
+        alignment: start;
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 9px;
+                alignment: start;
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 8px;
+                        background: Theme.violet-tint;
+                        border-width: 1px;
+                        border-color: Theme.violet-border;
+                        Image {
+                            source: @image-url("icons/shield.svg");
+                            width: 15px;
+                            height: 15px;
+                            colorize: Theme.violet;
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Dante Audio & LAN Isolation";
+                    font-size: 0.90rem;
+                    font-weight: 700;
+                    color: Theme.text-primary;
+                    vertical-alignment: center;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    horizontal-stretch: 0;
+                    height: 26px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.violet-border;
+                    background: insp-ta.has-hover ? #33205e : Theme.violet-tint;
+
+                    insp-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.inspect-clicked(); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 5px;
+                        alignment: center;
+                        Text {
+                            text: "HARD BYPASS";
+                            font-size: 0.65rem;
+                            font-weight: 700;
+                            letter-spacing: 0.3px;
+                            color: Theme.violet;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("icons/arrow-right.svg");
+                                width: 11px;
+                                height: 11px;
+                                colorize: Theme.violet;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: "Dante Virtual Soundcard (DVS) stays pinned to local LAN/VLAN with ultra-low latency clock sync and zero WAN packet interception.";
+            font-size: 0.71rem;
+            color: Theme.text-secondary;
+            wrap: word-wrap;
+        }
+
+        // Two recessed detail sub-tiles matching reference card layout
+        HorizontalLayout {
+            spacing: 10px;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                vertical-stretch: 0;
+                border-radius: 10px;
+                background: Theme.glass-sub;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+                    alignment: start;
+                    Text {
+                        text: "Protected Audio Processes";
+                        font-size: 0.65rem;
+                        color: Theme.text-muted;
+                    }
+                    HorizontalLayout {
+                        spacing: 7px;
+                        alignment: start;
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("icons/network.svg");
+                                width: 14px;
+                                height: 14px;
+                                colorize: Theme.cyan;
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "\{AppData.dante-excluded-procs} DVS / Audinate · ConMon";
+                            font-size: 0.77rem;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                vertical-stretch: 0;
+                border-radius: 10px;
+                background: Theme.glass-sub;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+                    alignment: start;
+                    Text {
+                        text: "Isolated LAN & Subnets";
+                        font-size: 0.65rem;
+                        color: Theme.text-muted;
+                    }
+                    HorizontalLayout {
+                        spacing: 7px;
+                        alignment: start;
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("icons/scales.svg");
+                                width: 14px;
+                                height: 14px;
+                                colorize: Theme.cyan;
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "\{AppData.dante-excluded-nics} Audio NIC · RFC1918 / APIPA";
+                            font-size: 0.77rem;
+                            font-weight: 600;
+                            color: Theme.text-primary;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom status strip matching reference
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    source: @image-url("icons/info.svg");
+                    width: 13px;
+                    height: 13px;
+                    colorize: Theme.text-muted;
+                }
+            }
+            Text {
+                text: "Current Status:";
+                font-size: 0.68rem;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+            Text {
+                text: "PROTECTED";
+                font-size: 0.68rem;
+                font-weight: 700;
+                color: Theme.emerald;
+                vertical-alignment: center;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: "·  Bypassed: \{AppData.dante-bypassed-frames}  ·  Out: \{AppData.total-bitrate-text} / In: \{AppData.total-inbound-text}";
+                font-size: 0.68rem;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
 component WanDeckColumn inherits VerticalLayout {
+    in property <bool> show-log-card: true;
+    in-out property <int> active-tab: 0; // 0 = WAN Signal Deck, 1 = Relay & NICs
     in-out property <bool> show-add-wan: false;
+    in-out property <bool> show-relay-bar: false;
+    in-out property <bool> show-mode-menu: false;
     in-out property <string> new-wan-name: "";
     in-out property <string> new-wan-iface: "";
     in-out property <string> new-wan-ip: "";
@@ -713,132 +1264,350 @@ component WanDeckColumn inherits VerticalLayout {
     spacing: 12px;
     alignment: start;
 
-    // Top deck control bar with active emerald underline accent (styled like reference)
+    // Top Floating Tab & Action Bar (matching reference left-column header)
     Rectangle {
         vertical-stretch: 0;
-        border-radius: 12px;
+        height: 48px;
+        border-radius: 13px;
         border-width: 1px;
         border-color: Theme.border;
-        background: Theme.glass-panel;
+        background: Theme.glass-bar;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: Theme.card-shadow;
 
         HorizontalLayout {
-            padding-left: 14px;
-            padding-right: 10px;
-            padding-top: 8px;
-            padding-bottom: 8px;
-            spacing: 10px;
+            padding-left: 6px;
+            padding-right: 8px;
+            spacing: 8px;
             alignment: space-between;
 
+            // Segmented Tabs: WAN Signal Deck | Relay & NICs
             HorizontalLayout {
-                spacing: 10px;
+                spacing: 4px;
                 alignment: start;
 
-                VerticalLayout {
-                    spacing: 4px;
-                    alignment: center;
+                // Tab 0: WAN Signal Deck
+                Rectangle {
+                    horizontal-stretch: 0;
+                    height: 36px;
+                    y: 6px;
+                    border-radius: 9px;
+                    background: root.active-tab == 0
+                        ? (Theme.dark ? #112420 : #e2f6ec)
+                        : (tab0-ta.has-hover ? Theme.glass-hover : transparent);
+                    clip: true;
+
+                    tab0-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.active-tab = 0; }
+                    }
 
                     HorizontalLayout {
-                        spacing: 8px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 7px;
+                        alignment: center;
+
                         VerticalLayout {
                             alignment: center;
                             Image {
-                                source: @image-url("icons/signal.svg");
-                                width: 16px;
-                                height: 16px;
-                                colorize: Theme.emerald;
+                                source: @image-url("icons/nav-wave.svg");
+                                width: 14px;
+                                height: 14px;
+                                colorize: root.active-tab == 0 ? Theme.emerald : Theme.text-muted;
                             }
                         }
                         Text {
                             text: "WAN Signal Deck";
-                            font-size: 0.92rem;
-                            font-weight: 700;
-                            color: Theme.text-primary;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: "\{AppData.wans.length} Available";
-                            font-size: 0.72rem;
-                            color: Theme.text-muted;
+                            font-size: 0.80rem;
+                            font-weight: root.active-tab == 0 ? 700 : 500;
+                            color: root.active-tab == 0 ? Theme.text-primary : Theme.text-secondary;
                             vertical-alignment: center;
                         }
                     }
 
-                    // Glowing emerald active underline
-                    Rectangle {
+                    if root.active-tab == 0 : Rectangle {
+                        x: 10px;
+                        y: parent.height - 2px;
+                        width: parent.width - 20px;
                         height: 2px;
-                        width: 124px;
                         border-radius: 1px;
-                        background: @linear-gradient(90deg, #22e584 0%, #38bdf866 100%);
+                        background: Theme.emerald;
+                    }
+                }
+
+                // Tab 1: Relay & NICs (repurposed from reference's 2nd tab)
+                Rectangle {
+                    horizontal-stretch: 0;
+                    height: 36px;
+                    y: 6px;
+                    border-radius: 9px;
+                    background: root.active-tab == 1
+                        ? (Theme.dark ? #10202e : #e0f2fe)
+                        : (tab1-ta.has-hover ? Theme.glass-hover : transparent);
+                    clip: true;
+
+                    tab1-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.active-tab = 1; }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 7px;
+                        alignment: center;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: @image-url("icons/network.svg");
+                                width: 14px;
+                                height: 14px;
+                                colorize: root.active-tab == 1 ? Theme.cyan : Theme.text-muted;
+                            }
+                        }
+                        Text {
+                            text: "Relay & NICs";
+                            font-size: 0.80rem;
+                            font-weight: root.active-tab == 1 ? 700 : 500;
+                            color: root.active-tab == 1 ? Theme.text-primary : Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.active-tab == 1 : Rectangle {
+                        x: 10px;
+                        y: parent.height - 2px;
+                        width: parent.width - 20px;
+                        height: 2px;
+                        border-radius: 1px;
+                        background: Theme.cyan;
                     }
                 }
             }
 
+            // Right controls: Steering Mode selector (repurposed from Auto v) + Add WAN
             HorizontalLayout {
                 spacing: 7px;
+                alignment: end;
+
                 VerticalLayout {
                     alignment: center;
-                    GlowActionButton {
+                    ActionButton {
                         icon: @image-url("icons/refresh.svg");
-                        label: "NICs";
-                        clicked => { Logic.refresh-interfaces(); }
+                        show-chevron: true;
+                        label: AppData.steering-mode == "failover" ? "Failover"
+                            : AppData.steering-mode == "burst" ? "Burst"
+                            : "Split";
+                        clicked => { root.show-mode-menu = !root.show-mode-menu; }
                     }
                 }
+
                 VerticalLayout {
                     alignment: center;
-                    GlowActionButton {
+                    ActionButton {
                         icon: @image-url("icons/plus.svg");
                         label: root.show-add-wan ? "Close" : "Add WAN";
-                        emerald-cta: !root.show-add-wan;
-                        clicked => { root.show-add-wan = !root.show-add-wan; }
+                        tone: root.show-add-wan ? "neutral" : "emerald";
+                        clicked => {
+                            root.active-tab = 0;
+                            root.show-add-wan = !root.show-add-wan;
+                        }
                     }
                 }
             }
         }
     }
 
-    // Main glassmorphic WAN Deck container
-    Rectangle {
+    // Inline Steering Mode picker bar (when mode selector clicked)
+    if root.show-mode-menu : Rectangle {
         vertical-stretch: 0;
-        border-radius: 14px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        background: Theme.glass-panel;
+
+        HorizontalLayout {
+            padding: 10px;
+            spacing: 7px;
+            alignment: space-between;
+
+            Text {
+                text: "STEERING MODE";
+                font-size: 0.65rem;
+                font-weight: 700;
+                letter-spacing: 0.5px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                FlatPillButton {
+                    label: "Split (Primary + Secondary)";
+                    active: AppData.steering-mode == "split";
+                    active-bg: Theme.emerald-tint;
+                    active-fg: Theme.emerald;
+                    active-border: Theme.emerald-border;
+                    clicked => {
+                        Logic.set-steering-mode("split");
+                        root.show-mode-menu = false;
+                    }
+                }
+                FlatPillButton {
+                    label: "Failover Only";
+                    active: AppData.steering-mode == "failover";
+                    active-bg: Theme.cyan-tint;
+                    active-fg: Theme.cyan;
+                    active-border: Theme.cyan-border;
+                    clicked => {
+                        Logic.set-steering-mode("failover");
+                        root.show-mode-menu = false;
+                    }
+                }
+                FlatPillButton {
+                    label: "Burst Redundancy";
+                    active: AppData.steering-mode == "burst";
+                    active-bg: Theme.amber-tint;
+                    active-fg: Theme.amber;
+                    active-border: Theme.amber-border;
+                    clicked => {
+                        Logic.set-steering-mode("burst");
+                        root.show-mode-menu = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // TAB 0: Main WAN Signal Deck Glass Panel
+    if root.active-tab == 0 : Rectangle {
+        vertical-stretch: 0;
+        border-radius: 15px;
         border-width: 1px;
         border-color: Theme.border;
         background: Theme.glass-panel;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: Theme.card-shadow;
 
         VerticalLayout {
-            padding: 12px;
+            padding: 14px;
             spacing: 12px;
             alignment: start;
 
-            // Inline live Cloud Relay endpoint bar
+            // Inner Card Sub-Header (matching reference: icon + WAN Signal Deck + N Available | [refresh] [Cloud Relay])
             HorizontalLayout {
                 spacing: 8px;
+                alignment: space-between;
 
-                Text {
-                    text: "CLOUD RELAY";
-                    font-size: 0.64rem;
-                    font-weight: 700;
-                    letter-spacing: 0.6px;
-                    color: Theme.text-muted;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    spacing: 9px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 26px;
+                            height: 26px;
+                            border-radius: 7px;
+                            background: Theme.emerald-tint;
+                            border-width: 1px;
+                            border-color: Theme.emerald-border;
+                            Image {
+                                source: @image-url("icons/signal.svg");
+                                width: 14px;
+                                height: 14px;
+                                colorize: Theme.emerald;
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "WAN Signal Deck";
+                        font-size: 0.90rem;
+                        font-weight: 700;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "\{AppData.wans.length} Available";
+                        font-size: 0.74rem;
+                        font-italic: true;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
                 }
 
-                StudioInput {
-                    horizontal-stretch: 1;
-                    height: 28px;
-                    text <=> root.relay-draft;
-                    placeholder: "ec2-ip-or-host:41000";
-                    accepted(val) => { Logic.update-relay-endpoint(val); }
-                }
+                HorizontalLayout {
+                    spacing: 7px;
+                    alignment: end;
 
-                VerticalLayout {
-                    alignment: center;
-                    GlassPillButton {
-                        label: "Apply Live";
-                        active: true;
-                        active-bg: Theme.cyan-tint;
-                        active-fg: Theme.cyan;
-                        active-border: Theme.cyan-border;
-                        clicked => { Logic.update-relay-endpoint(root.relay-draft); }
+                    VerticalLayout {
+                        alignment: center;
+                        SquareIconButton {
+                            width: 30px;
+                            height: 28px;
+                            icon: @image-url("icons/refresh.svg");
+                            clicked => { Logic.refresh-interfaces(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            height: 28px;
+                            has-icon: false;
+                            label: root.show-relay-bar ? "Hide Relay" : "Cloud Relay";
+                            tone: "cyan";
+                            clicked => { root.show-relay-bar = !root.show-relay-bar; }
+                        }
+                    }
+                }
+            }
+
+            // Toggleable inline Cloud Relay endpoint bar
+            if root.show-relay-bar : Rectangle {
+                vertical-stretch: 0;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.cyan-border;
+                background: Theme.glass-sub;
+
+                HorizontalLayout {
+                    padding: 9px;
+                    spacing: 8px;
+
+                    Text {
+                        text: "RELAY";
+                        font-size: 0.65rem;
+                        font-weight: 700;
+                        letter-spacing: 0.5px;
+                        color: Theme.cyan;
+                        vertical-alignment: center;
+                    }
+
+                    StudioInput {
+                        horizontal-stretch: 1;
+                        height: 28px;
+                        text <=> root.relay-draft;
+                        placeholder: "ec2-ip-or-host:41000";
+                        accepted(val) => { Logic.update-relay-endpoint(val); }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        FlatPillButton {
+                            label: "Apply Live";
+                            active: true;
+                            active-bg: Theme.cyan-tint;
+                            active-fg: Theme.cyan;
+                            active-border: Theme.cyan-border;
+                            clicked => { Logic.update-relay-endpoint(root.relay-draft); }
+                        }
                     }
                 }
             }
@@ -846,7 +1615,7 @@ component WanDeckColumn inherits VerticalLayout {
             // Expandable hot-add WAN drawer
             if root.show-add-wan : Rectangle {
                 vertical-stretch: 0;
-                border-radius: 10px;
+                border-radius: 11px;
                 border-width: 1px;
                 border-color: Theme.emerald-border;
                 background: Theme.glass-sub;
@@ -858,7 +1627,7 @@ component WanDeckColumn inherits VerticalLayout {
 
                     Text {
                         text: "Hot-Add WAN Connection (Zero-Restart Bind)";
-                        font-size: 0.76rem;
+                        font-size: 0.75rem;
                         font-weight: 700;
                         color: Theme.emerald;
                     }
@@ -919,7 +1688,7 @@ component WanDeckColumn inherits VerticalLayout {
                         }
                         VerticalLayout {
                             alignment: center;
-                            GlassPillButton {
+                            FlatPillButton {
                                 label: "Bind Live";
                                 active: true;
                                 clicked => {
@@ -948,154 +1717,236 @@ component WanDeckColumn inherits VerticalLayout {
         }
     }
 
-    // Live Failover & Telemetry Log card (matching bottom-left glass panel with Clear Logs)
-    Rectangle {
+    // TAB 1: Relay & NICs panel (repurposed from reference's second tab)
+    if root.active-tab == 1 : Rectangle {
         vertical-stretch: 0;
-        border-radius: 14px;
+        border-radius: 15px;
         border-width: 1px;
         border-color: Theme.border;
         background: Theme.glass-panel;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: Theme.card-shadow;
 
         VerticalLayout {
-            padding: 13px;
-            spacing: 9px;
+            padding: 14px;
+            spacing: 14px;
             alignment: start;
 
-            HorizontalLayout {
-                spacing: 7px;
-
-                VerticalLayout {
-                    alignment: center;
-                    Image {
-                        source: @image-url("icons/activity.svg");
-                        width: 15px;
-                        height: 15px;
-                        colorize: Theme.cyan;
-                    }
-                }
+            // Cloud Relay Endpoint editor
+            VerticalLayout {
+                spacing: 6px;
                 Text {
-                    text: "Live Failover & Telemetry Log";
+                    text: "Cloud Relay Endpoint (Amazon Linux / OCI)";
                     font-size: 0.84rem;
                     font-weight: 700;
                     color: Theme.text-primary;
-                    vertical-alignment: center;
                 }
-
-                Rectangle { horizontal-stretch: 1; }
-
                 Text {
-                    text: "Rev #\{AppData.config-revision}";
-                    font-size: 0.68rem;
-                    color: Theme.text-muted;
-                    vertical-alignment: center;
+                    text: "Changes apply immediately without restarting active streams. Active config revision #\{AppData.config-revision}.";
+                    font-size: 0.70rem;
+                    color: Theme.text-secondary;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    StudioInput {
+                        horizontal-stretch: 1;
+                        text <=> root.relay-draft;
+                        placeholder: "ec2-ip-or-host:41000";
+                        accepted(val) => { Logic.update-relay-endpoint(val); }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            has-icon: false;
+                            label: "Apply Live";
+                            tone: "cyan";
+                            clicked => { Logic.update-relay-endpoint(root.relay-draft); }
+                        }
+                    }
+                }
+            }
+
+            // Active Stream Ingests (live per-stream TX/RX & Tier routing)
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Active Local Broadcast Ingests (Encoder Targets)";
+                    font-size: 0.84rem;
+                    font-weight: 700;
+                    color: Theme.text-primary;
                 }
 
-                Rectangle {
-                    horizontal-stretch: 0;
-                    height: 22px;
-                    border-radius: 6px;
-                    background: clr-ta.has-hover ? Theme.glass-hover : transparent;
-
-                    clr-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { Logic.clear-events(); }
-                    }
+                for ing in AppData.ingests : Rectangle {
+                    vertical-stretch: 0;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: Theme.glass-card;
 
                     HorizontalLayout {
-                        padding-left: 7px;
-                        padding-right: 7px;
-                        spacing: 5px;
-                        Text {
-                            text: "Clear Logs";
-                            font-size: 0.69rem;
-                            font-weight: 500;
-                            color: clr-ta.has-hover ? Theme.text-primary : Theme.text-muted;
-                            vertical-alignment: center;
-                        }
+                        padding: 10px;
+                        spacing: 10px;
+                        alignment: space-between;
+
                         VerticalLayout {
-                            alignment: center;
-                            Image {
-                                source: @image-url("icons/trash.svg");
-                                width: 11px;
-                                height: 11px;
-                                colorize: clr-ta.has-hover ? Theme.coral : Theme.text-muted;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                Text {
+                                    text: "#\{ing.stream-id} · \{ing.name}";
+                                    font-size: 0.78rem;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                                StatusPill {
+                                    height: 18px;
+                                    label: ing.protocol;
+                                    fg: Theme.cyan;
+                                    bg: Theme.cyan-tint;
+                                }
+                            }
+                            Text {
+                                text: "\{ing.listen-addr}  ·  App: \{ing.app-exe}  ·  Path: \{ing.active-wan}";
+                                font-size: 0.68rem;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: "TX \{ing.tx-packets} / RX \{ing.rx-packets}";
+                                    font-size: 0.68rem;
+                                    font-weight: 600;
+                                    color: Theme.text-muted;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                StatusPill {
+                                    height: 22px;
+                                    label: ing.is-tier1 ? "Tier 1" : "Tier 2";
+                                    fg: ing.is-tier1 ? Theme.emerald : Theme.cyan;
+                                    bg: ing.is-tier1 ? Theme.emerald-solid-tint : Theme.cyan-solid-tint;
+                                    stroke: ing.is-tier1 ? Theme.emerald-border : Theme.cyan-border;
+                                }
                             }
                         }
                     }
                 }
             }
 
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            // Detected Network Interfaces
             VerticalLayout {
-                spacing: 6px;
-                alignment: start;
-
-                for ev in AppData.events : HorizontalLayout {
-                    spacing: 8px;
-
-                    Rectangle {
-                        horizontal-stretch: 0;
-                        width: 7px;
-                        height: 7px;
-                        border-radius: 3.5px;
-                        y: 5px;
-                        background:
-                            ev.severity == "ok" ? Theme.emerald
-                            : ev.severity == "warn" ? Theme.amber
-                            : ev.severity == "alert" ? Theme.coral
-                            : Theme.cyan;
-                    }
-
+                spacing: 8px;
+                HorizontalLayout {
+                    alignment: space-between;
                     Text {
-                        text: ev.severity == "ok" ? "Active"
-                            : ev.severity == "warn" ? "Warning"
-                            : ev.severity == "alert" ? "Failover"
-                            : "Notice";
-                        font-size: 0.72rem;
-                        font-weight: 600;
+                        text: "Detected Host Network Adapters";
+                        font-size: 0.84rem;
+                        font-weight: 700;
                         color: Theme.text-primary;
-                        width: 48px;
+                        vertical-alignment: center;
                     }
-
-                    Text {
-                        horizontal-stretch: 1;
-                        text: "—  \{ev.message}";
-                        font-size: 0.72rem;
-                        color: Theme.text-secondary;
-                        wrap: word-wrap;
+                    ActionButton {
+                        icon: @image-url("icons/refresh.svg");
+                        label: "Scan NICs";
+                        clicked => { Logic.refresh-interfaces(); }
                     }
+                }
 
-                    Text {
-                        text: ev.timestamp;
-                        font-size: 0.68rem;
-                        color: Theme.text-muted;
+                for nic in AppData.detected-nics : Rectangle {
+                    vertical-stretch: 0;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: nic.is-dante-excluded ? Theme.violet-border : Theme.border;
+                    background: Theme.glass-card;
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: nic.name;
+                                font-size: 0.82rem;
+                                font-weight: 700;
+                                color: Theme.text-primary;
+                            }
+                            Text {
+                                text: nic.is-dante-excluded ? "\{nic.ipv4} · \{nic.exclusion-reason}" : nic.ipv4;
+                                font-size: 0.69rem;
+                                color: nic.is-dante-excluded ? Theme.violet : Theme.text-secondary;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            if nic.is-dante-excluded : StatusPill {
+                                label: "DANTE LOCKED";
+                                fg: Theme.violet;
+                                bg: Theme.violet-tint;
+                                stroke: Theme.violet-border;
+                            }
+                            if !nic.is-dante-excluded : FlatPillButton {
+                                label: "+ Use as WAN";
+                                active: true;
+                                clicked => {
+                                    root.new-wan-name = nic.name;
+                                    root.new-wan-iface = nic.name;
+                                    root.new-wan-ip = nic.ipv4;
+                                    root.active-tab = 0;
+                                    root.show-add-wan = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
+
+    // Bottom-left Live Failover & Telemetry Log card
+    if root.show-log-card : TelemetryLogCard { }
 }
 
 component AppPatchbayColumn inherits VerticalLayout {
+    in property <bool> show-dante-card: true;
     in-out property <bool> show-add-app: false;
     in-out property <string> custom-app-label: "";
     in-out property <string> custom-app-exe: "";
+    callback inspect-dante();
 
     spacing: 12px;
     alignment: start;
 
-    // Right column header bar (styled like Broadcast App bar in reference)
+    // Right column top bar (aligned with left column top bar, height: 48px)
     Rectangle {
         vertical-stretch: 0;
-        border-radius: 12px;
+        height: 48px;
+        border-radius: 13px;
         border-width: 1px;
         border-color: Theme.border;
-        background: Theme.glass-panel;
+        background: Theme.glass-bar;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: Theme.card-shadow;
 
         HorizontalLayout {
             padding-left: 14px;
-            padding-right: 10px;
-            padding-top: 8px;
-            padding-bottom: 8px;
+            padding-right: 8px;
             spacing: 8px;
             alignment: space-between;
 
@@ -1113,7 +1964,7 @@ component AppPatchbayColumn inherits VerticalLayout {
                 }
                 Text {
                     text: "Broadcast App Patchbay";
-                    font-size: 0.92rem;
+                    font-size: 0.90rem;
                     font-weight: 700;
                     color: Theme.text-primary;
                     vertical-alignment: center;
@@ -1124,7 +1975,7 @@ component AppPatchbayColumn inherits VerticalLayout {
                 spacing: 7px;
                 VerticalLayout {
                     alignment: center;
-                    GlowActionButton {
+                    ActionButton {
                         icon: @image-url("icons/refresh.svg");
                         label: "PIDs";
                         clicked => { Logic.refresh-processes(); }
@@ -1132,10 +1983,10 @@ component AppPatchbayColumn inherits VerticalLayout {
                 }
                 VerticalLayout {
                     alignment: center;
-                    GlowActionButton {
+                    ActionButton {
                         icon: @image-url("icons/plus.svg");
                         label: root.show-add-app ? "Close" : "New App";
-                        emerald-cta: !root.show-add-app;
+                        tone: root.show-add-app ? "neutral" : "emerald";
                         clicked => { root.show-add-app = !root.show-add-app; }
                     }
                 }
@@ -1146,7 +1997,7 @@ component AppPatchbayColumn inherits VerticalLayout {
     // Expandable process picker & custom .exe drawer
     if root.show-add-app : Rectangle {
         vertical-stretch: 0;
-        border-radius: 12px;
+        border-radius: 13px;
         border-width: 1px;
         border-color: Theme.cyan-border;
         background: Theme.glass-panel;
@@ -1158,7 +2009,7 @@ component AppPatchbayColumn inherits VerticalLayout {
 
             Text {
                 text: "Add Application Rule Live (Instant Tier 1 Tunneling)";
-                font-size: 0.76rem;
+                font-size: 0.75rem;
                 font-weight: 700;
                 color: Theme.cyan;
             }
@@ -1166,7 +2017,7 @@ component AppPatchbayColumn inherits VerticalLayout {
             if AppData.running-candidates.length > 0 : HorizontalLayout {
                 spacing: 6px;
                 alignment: start;
-                for proc in AppData.running-candidates : GlassPillButton {
+                for proc in AppData.running-candidates : FlatPillButton {
                     label: proc;
                     clicked => {
                         root.custom-app-exe = proc;
@@ -1189,7 +2040,7 @@ component AppPatchbayColumn inherits VerticalLayout {
                 }
                 VerticalLayout {
                     alignment: center;
-                    GlassPillButton {
+                    FlatPillButton {
                         label: "Add Live";
                         active: true;
                         active-bg: Theme.cyan-tint;
@@ -1209,37 +2060,50 @@ component AppPatchbayColumn inherits VerticalLayout {
         }
     }
 
-    // Broadcast apps glass list
+    // Broadcast apps container (matching reference's calm dark glass app cards)
     Rectangle {
         vertical-stretch: 0;
-        border-radius: 14px;
+        border-radius: 15px;
         border-width: 1px;
         border-color: Theme.border;
         background: Theme.glass-panel;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: Theme.card-shadow;
 
         VerticalLayout {
-            padding: 11px;
-            spacing: 9px;
+            padding: 12px;
+            spacing: 10px;
             alignment: start;
 
             for app in AppData.apps : Rectangle {
                 vertical-stretch: 0;
                 border-radius: 11px;
                 border-width: 1px;
-                border-color: app.tunneled ? Theme.emerald-border.with-alpha(0.55) : Theme.border;
+                border-color: Theme.border;
                 background: Theme.glass-card;
+                drop-shadow-blur: 10px;
+                drop-shadow-offset-y: 2px;
+                drop-shadow-color: Theme.card-shadow;
 
                 HorizontalLayout {
-                    padding: 11px;
-                    spacing: 11px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 12px;
 
+                    // Actual OS/Brand App Icon
                     VerticalLayout {
                         alignment: center;
-                        AppIconTile {
+                        ActualAppIcon {
                             kind: app.icon-kind;
+                            native-icon: app.native-icon;
+                            has-native-icon: app.has-native-icon;
                         }
                     }
 
+                    // App title + live PID pill + real path / category
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 3px;
@@ -1248,43 +2112,62 @@ component AppPatchbayColumn inherits VerticalLayout {
                         HorizontalLayout {
                             spacing: 7px;
                             alignment: start;
+
                             Text {
                                 text: app.display-name;
-                                font-size: 0.88rem;
+                                font-size: 0.86rem;
                                 font-weight: 700;
                                 color: Theme.text-primary;
                                 vertical-alignment: center;
                             }
+
+                            Text {
+                                text: app.exe-name;
+                                font-size: 0.67rem;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+
                             if app.running : StatusPill {
                                 height: 18px;
                                 label: "LIVE · \{app.pid-count}";
                                 fg: Theme.emerald;
                                 bg: Theme.emerald-tint;
                             }
+                            if !app.running : StatusPill {
+                                height: 18px;
+                                label: "Idle";
+                                fg: Theme.text-muted;
+                                bg: Theme.glass-sub;
+                            }
                         }
 
                         Text {
-                            text: "\{app.exe-name}  ·  \{app.category}";
-                            font-size: 0.70rem;
+                            text: app.exe-path != ""
+                                ? "Path: \{app.exe-path}"
+                                : app.category;
+                            font-size: 0.68rem;
                             color: Theme.text-secondary;
                             overflow: elide;
                         }
                     }
 
+                    // Tier badge (matching reference's right-aligned Task badge)
                     VerticalLayout {
                         alignment: center;
                         StatusPill {
                             height: 24px;
                             label: app.tunneled ? "Tier 1" : "Tier 2";
                             fg: app.tunneled ? Theme.emerald : Theme.cyan;
-                            bg: app.tunneled ? Theme.emerald-tint : Theme.cyan-tint;
+                            bg: app.tunneled ? Theme.emerald-solid-tint : Theme.cyan-solid-tint;
                             stroke: app.tunneled ? Theme.emerald-border : Theme.cyan-border;
                         }
                     }
 
+                    // Flat toggle switch
                     VerticalLayout {
                         alignment: center;
-                        LuminousSwitch {
+                        StudioSwitch {
                             checked: app.tunneled;
                             toggled(val) => { Logic.toggle-app-tunnel(app.exe-name, val); }
                         }
@@ -1316,148 +2199,201 @@ component AppPatchbayColumn inherits VerticalLayout {
         }
     }
 
-    // Dante Audio & LAN Isolation card (styled like the violet glass card in reference)
+    // Bottom-right Dante Audio & LAN Isolation card
+    if root.show-dante-card : DanteIsolationCard {
+        inspect-clicked => { root.inspect-dante(); }
+    }
+}
+
+component SettingsAndSteeringView inherits VerticalLayout {
+    in-out property <string> relay-draft: AppData.relay-endpoint;
+    in-out property <string> loss-draft: AppData.policy-loss-failover;
+    in-out property <string> rtt-draft: AppData.policy-rtt-failover;
+    in-out property <string> missed-draft: AppData.policy-missed-down;
+    in-out property <string> recovery-draft: AppData.policy-recovery-secs;
+    in-out property <string> tier2-cap-draft: AppData.policy-tier2-kbps;
+
+    spacing: 14px;
+    alignment: start;
+
     Rectangle {
         vertical-stretch: 0;
-        border-radius: 14px;
+        border-radius: 15px;
         border-width: 1px;
-        border-color: Theme.violet-border;
-        background: Theme.dark
-            ? @linear-gradient(135deg, #1b1430dc 0%, #101522eb 58%, #0d121bf2 100%)
-            : Theme.glass-panel;
+        border-color: Theme.border;
+        background: Theme.glass-panel;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: Theme.card-shadow;
 
         VerticalLayout {
-            padding: 14px;
-            spacing: 11px;
+            padding: 18px;
+            spacing: 16px;
             alignment: start;
 
-            HorizontalLayout {
-                spacing: 10px;
-                alignment: space-between;
+            Text {
+                text: "Relay, Steering Policy & Console Settings";
+                font-size: 1.0rem;
+                font-weight: 700;
+                color: Theme.text-primary;
+            }
 
+            // Cloud Relay Endpoint
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Cloud Relay Endpoint";
+                    font-size: 0.78rem;
+                    font-weight: 600;
+                    color: Theme.text-secondary;
+                }
                 HorizontalLayout {
-                    spacing: 9px;
-                    alignment: start;
+                    spacing: 8px;
+                    StudioInput {
+                        horizontal-stretch: 1;
+                        text <=> root.relay-draft;
+                        placeholder: "ec2-ip-or-host:41000";
+                        accepted(val) => { Logic.update-relay-endpoint(val); }
+                    }
+                    ActionButton {
+                        has-icon: false;
+                        label: "Apply Live";
+                        tone: "cyan";
+                        clicked => { Logic.update-relay-endpoint(root.relay-draft); }
+                    }
+                }
+            }
 
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            // Steering Policy Mode
+            VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Dual-ISP Steering Mode";
+                    font-size: 0.78rem;
+                    font-weight: 600;
+                    color: Theme.text-secondary;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    FlatPillButton {
+                        label: "Split (Tier 1 Primary · Tier 2 Secondary)";
+                        active: AppData.steering-mode == "split";
+                        active-bg: Theme.emerald-tint;
+                        active-fg: Theme.emerald;
+                        active-border: Theme.emerald-border;
+                        clicked => { Logic.set-steering-mode("split"); }
+                    }
+                    FlatPillButton {
+                        label: "Failover Only";
+                        active: AppData.steering-mode == "failover";
+                        active-bg: Theme.cyan-tint;
+                        active-fg: Theme.cyan;
+                        active-border: Theme.cyan-border;
+                        clicked => { Logic.set-steering-mode("failover"); }
+                    }
+                    FlatPillButton {
+                        label: "Selective Burst Redundancy";
+                        active: AppData.steering-mode == "burst";
+                        active-bg: Theme.amber-tint;
+                        active-fg: Theme.amber;
+                        active-border: Theme.amber-border;
+                        clicked => { Logic.set-steering-mode("burst"); }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            // Failover & Anti-Flapping Hysteresis Policy (live zero-restart apply)
+            VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Failover Thresholds, Anti-Flapping Hysteresis & Tier 2 Pacing";
+                    font-size: 0.78rem;
+                    font-weight: 600;
+                    color: Theme.text-secondary;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
                     VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 30px;
-                            height: 30px;
-                            border-radius: 8px;
-                            background: Theme.violet-tint;
-                            border-width: 1px;
-                            border-color: Theme.violet-border;
-                            Image {
-                                source: @image-url("icons/shield.svg");
-                                width: 16px;
-                                height: 16px;
-                                colorize: Theme.violet;
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text { text: "Loss Failover (%)"; font-size: 0.66rem; color: Theme.text-muted; }
+                        StudioInput { text <=> root.loss-draft; placeholder: "4.0"; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text { text: "RTT Failover (ms)"; font-size: 0.66rem; color: Theme.text-muted; }
+                        StudioInput { text <=> root.rtt-draft; placeholder: "180"; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text { text: "Missed Probes"; font-size: 0.66rem; color: Theme.text-muted; }
+                        StudioInput { text <=> root.missed-draft; placeholder: "3"; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text { text: "Hysteresis (s)"; font-size: 0.66rem; color: Theme.text-muted; }
+                        StudioInput { text <=> root.recovery-draft; placeholder: "8"; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text { text: "Tier 2 Cap (kbps)"; font-size: 0.66rem; color: Theme.text-muted; }
+                        StudioInput { text <=> root.tier2-cap-draft; placeholder: "25000"; }
+                    }
+                    VerticalLayout {
+                        alignment: end;
+                        ActionButton {
+                            has-icon: false;
+                            label: "Apply Policy";
+                            tone: "emerald";
+                            clicked => {
+                                Logic.update-policy-thresholds(
+                                    root.loss-draft,
+                                    root.rtt-draft,
+                                    root.missed-draft,
+                                    root.recovery-draft,
+                                    root.tier2-cap-draft,
+                                );
                             }
                         }
                     }
+                }
+            }
 
+            Rectangle { height: 1px; background: Theme.divider; }
+
+            // Appearance & Hot-Reload Info
+            HorizontalLayout {
+                alignment: space-between;
+                VerticalLayout {
+                    spacing: 3px;
                     Text {
-                        text: "Dante Audio & LAN Isolation";
-                        font-size: 0.90rem;
-                        font-weight: 700;
-                        color: Theme.text-primary;
-                        vertical-alignment: center;
+                        text: "Interface Theme";
+                        font-size: 0.78rem;
+                        font-weight: 600;
+                        color: Theme.text-secondary;
+                    }
+                    Text {
+                        text: "Active Routing: Tier 1 -> \{AppData.active-tier1-label} · Tier 2 -> \{AppData.active-tier2-label} · Config Rev #\{AppData.config-revision}";
+                        font-size: 0.70rem;
+                        color: Theme.text-muted;
                     }
                 }
-
-                VerticalLayout {
-                    alignment: center;
-                    StatusPill {
-                        height: 24px;
-                        label: "HARD BYPASS";
-                        fg: Theme.violet;
-                        bg: Theme.violet-tint;
-                        stroke: Theme.violet-border;
+                ActionButton {
+                    icon: @image-url("icons/theme.svg");
+                    label: Theme.dark ? "Switch to Light" : "Switch to Dark";
+                    clicked => {
+                        Theme.dark = !Theme.dark;
+                        Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light;
                     }
-                }
-            }
-
-            Text {
-                text: "Dante Virtual Soundcard (DVS) stays pinned to local LAN/VLAN with ultra-low latency clock sync and zero WAN packet interception.";
-                font-size: 0.72rem;
-                color: Theme.text-secondary;
-                wrap: word-wrap;
-            }
-
-            // Two glass detail tiles (matching reference card layout)
-            HorizontalLayout {
-                spacing: 9px;
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                    vertical-stretch: 0;
-                    border-radius: 10px;
-                    background: Theme.glass-sub;
-                    border-width: 1px;
-                    border-color: Theme.border;
-
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 4px;
-                        alignment: start;
-                        Text { text: "Protected Audio Processes"; font-size: 0.66rem; color: Theme.text-muted; }
-                        Text { text: "\{AppData.dante-excluded-procs} DVS / Audinate · ConMon"; font-size: 0.78rem; font-weight: 700; color: Theme.text-primary; overflow: elide; }
-                    }
-                }
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                    vertical-stretch: 0;
-                    border-radius: 10px;
-                    background: Theme.glass-sub;
-                    border-width: 1px;
-                    border-color: Theme.border;
-
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 4px;
-                        alignment: start;
-                        Text { text: "Isolated Local Subnets & NICs"; font-size: 0.66rem; color: Theme.text-muted; }
-                        Text { text: "\{AppData.dante-excluded-nics} Audio NIC · RFC1918 / APIPA"; font-size: 0.78rem; font-weight: 700; color: Theme.violet; overflow: elide; }
-                    }
-                }
-            }
-
-            // Bottom status strip (matching reference info footer)
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: start;
-
-                VerticalLayout {
-                    alignment: center;
-                    Image {
-                        source: @image-url("icons/info.svg");
-                        width: 13px;
-                        height: 13px;
-                        colorize: Theme.text-muted;
-                    }
-                }
-                Text {
-                    text: "Current Status:";
-                    font-size: 0.69rem;
-                    color: Theme.text-muted;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: "PROTECTED";
-                    font-size: 0.69rem;
-                    font-weight: 700;
-                    color: Theme.emerald;
-                    vertical-alignment: center;
-                }
-                Text {
-                    horizontal-stretch: 1;
-                    text: "·  PTP/Audio Ports 319, 320, 4440, 14336-37  ·  0 WAN Intercepts";
-                    font-size: 0.68rem;
-                    color: Theme.text-muted;
-                    vertical-alignment: center;
-                    overflow: elide;
                 }
             }
         }
@@ -1466,10 +2402,10 @@ component AppPatchbayColumn inherits VerticalLayout {
 
 export component MainWindow inherits Window {
     title: "Stream.Bond — Dual-ISP Broadcast Steering Console";
-    min-width: 740px;
+    min-width: 820px;
     min-height: 620px;
-    preferred-width: 1240px;
-    preferred-height: 780px;
+    preferred-width: 1280px;
+    preferred-height: 760px;
     background: Theme.canvas;
 
     init => {
@@ -1477,30 +2413,17 @@ export component MainWindow inherits Window {
     }
 
     property <bool> is-wide: root.width >= 960px;
+    // Active navigation rail view: "dashboard" | "wans" | "apps" | "dante" | "logs" | "settings"
+    in-out property <string> active-view: "dashboard";
 
-    // Atmospheric aurora glow layers (dark studio mode)
-    if Theme.dark : Rectangle {
-        x: root.width * 0.72 - 460px;
-        y: -360px;
-        width: 920px;
-        height: 920px;
-        background: @radial-gradient(circle, #0f765d58 0%, #0a363628 42%, transparent 72%);
-    }
-
-    if Theme.dark : Rectangle {
-        x: root.width * 0.88 - 420px;
-        y: root.height - 340px;
-        width: 840px;
-        height: 840px;
-        background: @radial-gradient(circle, #0e626348 0%, #08273822 45%, transparent 72%);
-    }
-
-    if Theme.dark : Rectangle {
-        x: -220px;
-        y: -180px;
-        width: 640px;
-        height: 640px;
-        background: @radial-gradient(circle, #0e4a4742 0%, transparent 70%);
+    // Atmospheric sweeping silk-wave background (dark studio mode)
+    if Theme.dark : Image {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        source: @image-url("icons/bg-aurora.svg");
+        image-fit: cover;
     }
 
     VerticalLayout {
@@ -1508,16 +2431,20 @@ export component MainWindow inherits Window {
         y: 0px;
         width: root.width;
         height: root.height;
-        padding: 16px;
-        spacing: 14px;
+        padding-left: 14px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 14px;
+        spacing: 12px;
 
-        // Top Master Header Bar (brand emblem + System Active pill + steering mode + theme)
+        // Top Master Header Bar (matching reference top bar proportions)
         HorizontalLayout {
+            height: 44px;
             spacing: 12px;
             alignment: space-between;
 
             HorizontalLayout {
-                spacing: 14px;
+                spacing: 16px;
                 alignment: start;
 
                 // Brand emblem + wordmark
@@ -1527,8 +2454,8 @@ export component MainWindow inherits Window {
                         alignment: center;
                         Image {
                             source: @image-url("icons/logo.svg");
-                            width: 34px;
-                            height: 34px;
+                            width: 36px;
+                            height: 36px;
                         }
                     }
 
@@ -1538,18 +2465,18 @@ export component MainWindow inherits Window {
                         Text {
                             text: "Stream.Bond";
                             font-size: 1.08rem;
-                            font-weight: 800;
+                            font-weight: 700;
                             color: Theme.text-primary;
                         }
                         Text {
                             text: "Broadcast · Network · Control";
-                            font-size: 0.68rem;
+                            font-size: 0.67rem;
                             color: Theme.text-muted;
                         }
                     }
                 }
 
-                // Luminous System Active / Failover glass pill with live signal bars
+                // Live System / Relay Status pill with 4-bar signal icon (no glow)
                 VerticalLayout {
                     alignment: center;
                     Rectangle {
@@ -1557,29 +2484,41 @@ export component MainWindow inherits Window {
                         height: 32px;
                         border-radius: 10px;
                         border-width: 1px;
-                        border-color: AppData.in-failover ? Theme.amber-border : Theme.emerald-border;
-                        background: AppData.in-failover ? Theme.amber-tint : Theme.glass-panel;
+                        border-color:
+                            AppData.system-status-tone == "alert" ? Theme.coral-border
+                            : AppData.system-status-tone == "warn" ? Theme.amber-border
+                            : Theme.border;
+                        background:
+                            AppData.system-status-tone == "alert" ? Theme.coral-tint
+                            : AppData.system-status-tone == "warn" ? Theme.amber-tint
+                            : Theme.glass-bar;
 
                         HorizontalLayout {
-                            padding-left: 11px;
-                            padding-right: 11px;
-                            spacing: 8px;
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 9px;
 
                             VerticalLayout {
                                 alignment: center;
                                 Rectangle {
-                                    width: 8px;
-                                    height: 8px;
-                                    border-radius: 4px;
-                                    background: AppData.in-failover ? Theme.amber : Theme.emerald;
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 3.5px;
+                                    background:
+                                        AppData.system-status-tone == "alert" ? Theme.coral
+                                        : AppData.system-status-tone == "warn" ? Theme.amber
+                                        : Theme.emerald;
                                 }
                             }
 
                             Text {
-                                text: AppData.in-failover ? "Failover Active" : "System Active";
+                                text: AppData.system-status-label;
                                 font-size: 0.76rem;
-                                font-weight: 700;
-                                color: AppData.in-failover ? Theme.amber : Theme.emerald;
+                                font-weight: 600;
+                                color:
+                                    AppData.system-status-tone == "alert" ? Theme.coral
+                                    : AppData.system-status-tone == "warn" ? Theme.amber
+                                    : Theme.emerald;
                                 vertical-alignment: center;
                             }
 
@@ -1589,117 +2528,261 @@ export component MainWindow inherits Window {
                                     source: @image-url("icons/bars.svg");
                                     width: 14px;
                                     height: 14px;
-                                    colorize: AppData.in-failover ? Theme.amber : Theme.emerald;
+                                    colorize:
+                                        AppData.system-status-tone == "alert" ? Theme.coral
+                                        : AppData.system-status-tone == "warn" ? Theme.amber
+                                        : Theme.emerald;
                                 }
                             }
                         }
                     }
                 }
 
-                // Compact live routing summary (hidden on very narrow windows)
-                if root.width >= 1060px : VerticalLayout {
+                if AppData.recovery-note != "" : VerticalLayout {
                     alignment: center;
-                    Text {
-                        text: AppData.recovery-note != ""
-                            ? "Tier 1: \{AppData.active-tier1-label}  ·  \{AppData.recovery-note}  ·  \{AppData.total-bitrate-text}"
-                            : "Tier 1 -> \{AppData.active-tier1-label}  ·  Tier 2 -> \{AppData.active-tier2-label}  ·  \{AppData.total-bitrate-text}";
-                        font-size: 0.74rem;
-                        color: AppData.in-failover ? Theme.amber : Theme.text-secondary;
-                        overflow: elide;
+                    StatusPill {
+                        height: 24px;
+                        label: AppData.recovery-note;
+                        fg: Theme.amber;
+                        bg: Theme.amber-tint;
+                        stroke: Theme.amber-border;
                     }
                 }
             }
 
-            // Right utility cluster: Steering Mode segmented pill + Theme toggle
+            // Right utility icons (clean & minimal matching reference top-right)
             HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
 
                 VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        horizontal-stretch: 0;
-                        height: 32px;
-                        border-radius: 9px;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        background: Theme.glass-panel;
-
-                        HorizontalLayout {
-                            padding: 3px;
-                            spacing: 3px;
-
-                            GlassPillButton {
-                                height: 24px;
-                                label: "Split";
-                                active: AppData.steering-mode == "split";
-                                active-bg: Theme.emerald-tint;
-                                active-fg: Theme.emerald;
-                                active-border: Theme.emerald-border;
-                                clicked => { Logic.set-steering-mode("split"); }
-                            }
-                            GlassPillButton {
-                                height: 24px;
-                                label: "Failover";
-                                active: AppData.steering-mode == "failover";
-                                active-bg: Theme.cyan-tint;
-                                active-fg: Theme.cyan;
-                                active-border: Theme.cyan-border;
-                                clicked => { Logic.set-steering-mode("failover"); }
-                            }
-                            GlassPillButton {
-                                height: 24px;
-                                label: "Burst";
-                                active: AppData.steering-mode == "burst";
-                                active-bg: Theme.amber-tint;
-                                active-fg: Theme.amber;
-                                active-border: Theme.amber-border;
-                                clicked => { Logic.set-steering-mode("burst"); }
-                            }
-                        }
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    GlowActionButton {
+                    SquareIconButton {
                         icon: @image-url("icons/theme.svg");
-                        label: Theme.dark ? "Light" : "Dark";
                         clicked => {
                             Theme.dark = !Theme.dark;
                             Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light;
                         }
                     }
                 }
+
+                VerticalLayout {
+                    alignment: center;
+                    SquareIconButton {
+                        icon: @image-url("icons/nav-settings.svg");
+                        active: root.active-view == "settings";
+                        clicked => {
+                            root.active-view = root.active-view == "settings" ? "dashboard" : "settings";
+                        }
+                    }
+                }
             }
         }
 
-        // Responsive Glassmorphic Workspace
-        ScrollView {
+        // Main Body: Left Navigation Rail + Content Workspace
+        HorizontalLayout {
             vertical-stretch: 1;
+            spacing: 14px;
 
-            VerticalLayout {
-                padding-right: 4px;
-                alignment: start;
+            // Left Vertical Navigation Rail (matching reference's rounded vertical pill bar)
+            Rectangle {
+                horizontal-stretch: 0;
+                width: 48px;
+                border-radius: 15px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.rail-bg;
+                drop-shadow-blur: 14px;
+                drop-shadow-offset-y: 4px;
+                drop-shadow-color: Theme.card-shadow;
 
-                if root.is-wide : HorizontalLayout {
-                    spacing: 16px;
+                VerticalLayout {
+                    padding-top: 8px;
+                    padding-bottom: 10px;
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 8px;
+                    alignment: space-between;
 
-                    WanDeckColumn {
-                        horizontal-stretch: 12;
+                    VerticalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        NavRailItem {
+                            icon: @image-url("icons/nav-home.svg");
+                            active: root.active-view == "dashboard";
+                            clicked => { root.active-view = "dashboard"; }
+                        }
+
+                        NavRailItem {
+                            icon: @image-url("icons/nav-wave.svg");
+                            active: root.active-view == "wans";
+                            clicked => { root.active-view = "wans"; }
+                        }
+
+                        NavRailItem {
+                            icon: @image-url("icons/signal.svg");
+                            active: root.active-view == "dante";
+                            clicked => { root.active-view = "dante"; }
+                        }
+
+                        NavRailItem {
+                            icon: @image-url("icons/nav-apps.svg");
+                            active: root.active-view == "apps";
+                            clicked => { root.active-view = "apps"; }
+                        }
+
+                        NavRailItem {
+                            icon: @image-url("icons/nav-logs.svg");
+                            active: root.active-view == "logs";
+                            clicked => { root.active-view = "logs"; }
+                        }
+
+                        NavRailItem {
+                            icon: @image-url("icons/nav-settings.svg");
+                            active: root.active-view == "settings";
+                            clicked => { root.active-view = "settings"; }
+                        }
                     }
 
-                    AppPatchbayColumn {
-                        horizontal-stretch: 11;
+                    // Bottom Agent status avatar/badge (matching bottom of rail in reference)
+                    Rectangle {
+                        width: 34px;
+                        height: 34px;
+                        border-radius: 17px;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        background: agent-ta.has-hover ? Theme.glass-hover : Theme.glass-sub;
+
+                        agent-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.active-view = "settings"; }
+                        }
+
+                        Image {
+                            source: @image-url("icons/user-agent.svg");
+                            width: 16px;
+                            height: 16px;
+                            colorize: Theme.text-secondary;
+                        }
+
+                        Rectangle {
+                            x: 24px;
+                            y: 24px;
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            border-width: 1.5px;
+                            border-color: Theme.rail-bg;
+                            background: AppData.in-failover ? Theme.amber : Theme.emerald;
+                        }
                     }
                 }
+            }
 
-                if !root.is-wide : VerticalLayout {
-                    spacing: 16px;
+            // Main Workspace Area
+            ScrollView {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
 
-                    WanDeckColumn { }
+                VerticalLayout {
+                    padding-right: 4px;
+                    alignment: start;
 
-                    AppPatchbayColumn { }
+                    // VIEW: Dashboard (Exact 2-column layout matching reference image)
+                    if root.active-view == "dashboard" && root.is-wide : HorizontalLayout {
+                        spacing: 14px;
+
+                        WanDeckColumn {
+                            horizontal-stretch: 11;
+                        }
+
+                        AppPatchbayColumn {
+                            horizontal-stretch: 11;
+                            inspect-dante => { root.active-view = "dante"; }
+                        }
+                    }
+
+                    if root.active-view == "dashboard" && !root.is-wide : VerticalLayout {
+                        spacing: 14px;
+
+                        WanDeckColumn { }
+
+                        AppPatchbayColumn {
+                            inspect-dante => { root.active-view = "dante"; }
+                        }
+                    }
+
+                    // VIEW: Focused WAN Links & Relay
+                    if root.active-view == "wans" : WanDeckColumn {
+                        show-log-card: false;
+                    }
+
+                    // VIEW: Focused Broadcast App Patchbay
+                    if root.active-view == "apps" : AppPatchbayColumn {
+                        show-dante-card: false;
+                    }
+
+                    // VIEW: Dante Audio & LAN Isolation Details
+                    if root.active-view == "dante" : VerticalLayout {
+                        spacing: 14px;
+                        DanteIsolationCard {
+                            inspect-clicked => { root.active-view = "dashboard"; }
+                        }
+                        Rectangle {
+                            vertical-stretch: 0;
+                            border-radius: 15px;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            background: Theme.glass-panel;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-offset-y: 4px;
+                            drop-shadow-color: Theme.card-shadow;
+
+                            VerticalLayout {
+                                padding: 15px;
+                                spacing: 10px;
+                                Text {
+                                    text: "Enforced Local Audio Bypass Rules";
+                                    font-size: 0.88rem;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                }
+                                Text {
+                                    text: "Processes: \{AppData.dante-processes-text}";
+                                    font-size: 0.74rem;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: "Protected Ports (UDP/TCP): \{AppData.dante-ports-text}";
+                                    font-size: 0.74rem;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: "Local Subnets Never Tunneled: \{AppData.local-cidrs-text}";
+                                    font-size: 0.74rem;
+                                    color: Theme.text-secondary;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: "Live Dante / Local Bypassed Frames: \{AppData.dante-bypassed-frames}";
+                                    font-size: 0.74rem;
+                                    font-weight: 600;
+                                    color: Theme.emerald;
+                                }
+                            }
+                        }
+                    }
+
+                    // VIEW: Expanded Telemetry & Failover Log
+                    if root.active-view == "logs" : TelemetryLogCard {
+                        expanded: true;
+                    }
+
+                    // VIEW: Settings & Steering Policy
+                    if root.active-view == "settings" : SettingsAndSteeringView { }
                 }
             }
         }

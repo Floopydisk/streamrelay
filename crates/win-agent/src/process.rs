@@ -13,25 +13,31 @@ pub enum TrafficClass {
     Tier2Standard,
 }
 
-/// Snapshot of currently running OS executables (case-insensitive map -> PIDs).
+/// Snapshot of currently running OS executables (case-insensitive map -> (display, pids, exe_path)).
 #[derive(Debug, Clone, Default)]
 pub struct RunningProcessSnapshot {
-    by_exe_lower: HashMap<String, (String, Vec<u32>)>,
+    by_exe_lower: HashMap<String, (String, Vec<u32>, Option<String>)>,
 }
 
 impl RunningProcessSnapshot {
     pub fn pids_for_exe(&self, exe_name: &str) -> &[u32] {
         self.by_exe_lower
             .get(&exe_name.to_ascii_lowercase())
-            .map(|(_, pids)| pids.as_slice())
+            .map(|(_, pids, _)| pids.as_slice())
             .unwrap_or(&[])
+    }
+
+    pub fn path_for_exe(&self, exe_name: &str) -> Option<&str> {
+        self.by_exe_lower
+            .get(&exe_name.to_ascii_lowercase())
+            .and_then(|(_, _, path)| path.as_deref())
     }
 
     /// Returns deduplicated executable names suitable for the UI process picker,
     /// strictly omitting Dante/Audinate audio services and system kernel pseudo-processes.
     pub fn selectable_candidates(&self, exclusions: &ExclusionConfig) -> Vec<String> {
         let mut names = BTreeSet::new();
-        for (display, _) in self.by_exe_lower.values() {
+        for (display, _, _) in self.by_exe_lower.values() {
             if is_dante_process(display, exclusions) {
                 continue;
             }
@@ -110,11 +116,14 @@ pub fn scan_running_processes() -> RunningProcessSnapshot {
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
                 if !exe.is_empty() {
                     let key = exe.to_ascii_lowercase();
-                    snap.by_exe_lower
+                    let slot = snap
+                        .by_exe_lower
                         .entry(key)
-                        .or_insert_with(|| (exe, Vec::new()))
-                        .1
-                        .push(entry.th32ProcessID);
+                        .or_insert_with(|| (exe, Vec::new(), None));
+                    slot.1.push(entry.th32ProcessID);
+                    if slot.2.is_none() {
+                        slot.2 = query_process_image_path(entry.th32ProcessID);
+                    }
                 }
                 if Process32NextW(handle, &mut entry) == 0 {
                     break;
@@ -124,6 +133,30 @@ pub fn scan_running_processes() -> RunningProcessSnapshot {
         CloseHandle(handle);
     }
     snap
+}
+
+#[cfg(windows)]
+fn query_process_image_path(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    unsafe {
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(proc_handle);
+        if ok != 0 && len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(not(windows))]

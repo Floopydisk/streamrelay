@@ -31,3 +31,6 @@ windows-sys.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
+
+[dev-dependencies]
+linux-relay = { path = "../linux-relay" }

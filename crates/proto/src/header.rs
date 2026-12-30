@@ -23,6 +23,10 @@ impl PacketFlags {
     pub const DUPLICATE: u8 = 0b0000_1000;
     pub const CONTROL: u8 = 0b0001_0000;
     pub const KEYFRAME_HINT: u8 = 0b0010_0000;
+    /// Packet flows from cloud relay back to Windows agent (e.g. SRT ACK/handshake, RTMP server response).
+    pub const RETURN_PATH: u8 = 0b0100_0000;
+    /// Signals a new encoder session on this `stream_id` so the receiver resets sequence tracking.
+    pub const STREAM_RESET: u8 = 0b1000_0000;
 
     pub const fn new(bits: u8) -> Self {
         Self(bits)

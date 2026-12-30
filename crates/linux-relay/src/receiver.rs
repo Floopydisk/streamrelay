@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use bytes::Bytes;
 use proto::{
     Packet, PacketFlags, PacketHeader, ProbePayload, TrafficTier, decode_packet,
     decode_probe_payload, encode_packet, encode_probe_payload,
@@ -12,17 +12,18 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-/// Decoded inbound data packet tagged with the source WAN socket address.
+/// Decoded inbound data/control packet tagged with the source WAN socket address.
 #[derive(Debug)]
 pub struct InboundDatagram {
     pub src_addr: SocketAddr,
     pub packet: Packet,
 }
 
-/// Multi-path UDP ingress receiver that answers end-to-end health probes immediately
+/// Multi-path UDP ingress receiver that answers end-to-end health probes immediately,
+/// shares its bound socket with outbound forwarders for bidirectional return traffic,
 /// and dispatches data frames into the per-stream reorder aggregator.
 pub struct MultiPathReceiver {
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
 }
 
 impl MultiPathReceiver {
@@ -46,9 +47,17 @@ impl MultiPathReceiver {
             .with_context(|| format!("failed to bind UDP ingress on {addr}"))?;
 
         let std_sock: std::net::UdpSocket = raw.into();
-        let socket = UdpSocket::from_std(std_sock)?;
+        let socket = Arc::new(UdpSocket::from_std(std_sock)?);
         info!(local_addr = %socket.local_addr()?, "multi-path UDP ingress listening");
         Ok(Self { socket })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.socket.local_addr()?)
+    }
+
+    pub fn shared_socket(&self) -> Arc<UdpSocket> {
+        Arc::clone(&self.socket)
     }
 
     pub async fn run(
@@ -86,7 +95,9 @@ impl MultiPathReceiver {
                         continue;
                     }
 
-                    if packet.header.flags.contains(PacketFlags::DATA) {
+                    if packet.header.flags.contains(PacketFlags::DATA)
+                        || packet.header.flags.contains(PacketFlags::STREAM_RESET)
+                    {
                         if tx.try_send(InboundDatagram { src_addr: src, packet }).is_err() {
                             warn!(%src, "aggregator ingress channel saturated; dropping frame");
                         }
@@ -131,6 +142,3 @@ pub fn now_unix_us() -> u64 {
         .unwrap_or_default()
         .as_micros() as u64
 }
-
-#[allow(dead_code)]
-fn _bytes_check(_: Bytes) {}

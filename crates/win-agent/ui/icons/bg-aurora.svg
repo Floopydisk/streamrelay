@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" fill="none">
+  <defs>
+    <linearGradient id="canvasBase" x1="0" y1="0" x2="1440" y2="900" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#05080b"/>
+      <stop offset="50%" stop-color="#070c10"/>
+      <stop offset="100%" stop-color="#05090d"/>
+    </linearGradient>
+    <radialGradient id="topRightAmbient" cx="76%" cy="8%" r="48%">
+      <stop offset="0%" stop-color="#14b882" stop-opacity="0.28"/>
+      <stop offset="40%" stop-color="#0c6b58" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#05080b" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bottomRightAmbient" cx="84%" cy="94%" r="42%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#0d5f66" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#05080b" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="topLeftAmbient" cx="12%" cy="10%" r="36%">
+      <stop offset="0%" stop-color="#0f766e" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#05080b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="silkTop1" x1="560" y1="180" x2="1440" y2="-40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#10b981" stop-opacity="0.22"/>
+      <stop offset="68%" stop-color="#34f59a" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#0d9488" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="silkTop2" x1="700" y1="220" x2="1440" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#14b8a6" stop-opacity="0.18"/>
+      <stop offset="80%" stop-color="#22e584" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="silkBottom1" x1="820" y1="920" x2="1440" y2="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#059669" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#14b882" stop-opacity="0.24"/>
+      <stop offset="85%" stop-color="#22d3ee" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#05080b" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1440" height="900" fill="url(#canvasBase)"/>
+  <rect width="1440" height="900" fill="url(#topRightAmbient)"/>
+  <rect width="1440" height="900" fill="url(#bottomRightAmbient)"/>
+  <rect width="1440" height="900" fill="url(#topLeftAmbient)"/>
+
+  <!-- Sweeping silk-like emerald/teal aurora ribbons matching the reference aesthetic -->
+  <path d="M520 140 C740 165, 910 35, 1120 -15 L1440 -15 L1440 120 C1230 140, 1080 235, 840 190 C690 160, 590 150, 520 140 Z" fill="url(#silkTop1)"/>
+  <path d="M680 185 C910 215, 1080 75, 1340 25 L1440 12 L1440 175 C1240 215, 1090 290, 860 245 C760 225, 710 200, 680 185 Z" fill="url(#silkTop2)"/>
+  <path d="M560 132 C790 145, 965 30, 1165 -20" stroke="#6ee7b7" stroke-opacity="0.28" stroke-width="1.6"/>
+  <path d="M740 170 C950 188, 1125 65, 1440 18" stroke="#34d399" stroke-opacity="0.22" stroke-width="1.4"/>
+
+  <!-- Bottom right sweeping ribbon -->
+  <path d="M840 910 C1010 855, 1150 750, 1340 745 C1390 744, 1420 755, 1440 770 L1440 910 Z" fill="url(#silkBottom1)"/>
+  <path d="M900 905 C1065 835, 1205 742, 1440 756" stroke="#34d399" stroke-opacity="0.24" stroke-width="1.6"/>
+  <path d="M1010 905 C1145 848, 1270 792, 1440 812" stroke="#2dd4bf" stroke-opacity="0.18" stroke-width="1.2"/>
+</svg>

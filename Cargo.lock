@@ -5519,6 +5519,7 @@ dependencies = [
  "chrono",
  "clap",
  "if-addrs",
+ "linux-relay",
  "notify",
  "proto",
  "serde",

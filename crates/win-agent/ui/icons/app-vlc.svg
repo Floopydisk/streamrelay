@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="vlcOrange" x1="14" y1="8" x2="36" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff9924"/>
+      <stop offset="100%" stop-color="#e85d04"/>
+    </linearGradient>
+  </defs>
+  <path d="M10 38.5L13.5 32H34.5L38 38.5C38.6 39.6 37.8 41 36.5 41H11.5C10.2 41 9.4 39.6 10 38.5Z" fill="#d94e04"/>
+  <path d="M21.8 8.2C22.4 6.6 25.6 6.6 26.2 8.2L34.2 35H13.8L21.8 8.2Z" fill="url(#vlcOrange)"/>
+  <path d="M19.5 16H28.5L30.1 21.2H17.9L19.5 16Z" fill="#f8fafc"/>
+  <path d="M16.3 26.6H31.7L33.2 31.8H14.8L16.3 26.6Z" fill="#f8fafc"/>
+</svg>

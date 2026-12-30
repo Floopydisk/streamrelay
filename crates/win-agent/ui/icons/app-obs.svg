@@ -1,5 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-  <circle cx="12" cy="12" r="9"/>
-  <path d="M12 3a9 9 0 0 1 7 14.5"/>
-  <circle cx="12" cy="12" r="3"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48" fill="none">
+  <defs>
+    <linearGradient id="obsBg" x1="6" y1="4" x2="42" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2a2e36"/>
+      <stop offset="60%" stop-color="#13161b"/>
+      <stop offset="100%" stop-color="#090b0e"/>
+    </linearGradient>
+  </defs>
+  <circle cx="24" cy="24" r="21" fill="url(#obsBg)" stroke="#e2e8f0" stroke-opacity="0.85" stroke-width="1.6"/>
+  <!-- Classic OBS Studio 3-blade swirl aperture -->
+  <path d="M24 9.5C19.6 9.5 16 13.1 16 17.5C16 20.6 17.8 23.3 20.5 24.6C18.9 22.8 18.6 20.0 20.1 17.9C21.7 15.6 24.9 15.0 27.3 16.5C28.9 17.6 29.8 19.3 29.8 21.1C31.2 19.4 31.8 17.2 31.3 14.9C30.4 11.7 27.4 9.5 24 9.5Z" fill="#f8fafc"/>
+  <path d="M36.6 31.2C38.8 27.4 37.5 22.5 33.7 20.3C31.0 18.7 27.7 18.9 25.3 20.6C27.7 20.2 30.2 21.4 31.3 23.7C32.5 26.2 31.4 29.3 28.9 30.6C27.2 31.5 25.2 31.4 23.6 30.5C24.4 32.5 26.0 34.1 28.2 34.9C31.4 36.0 34.9 34.2 36.6 31.2Z" fill="#f8fafc"/>
+  <path d="M11.4 31.2C13.6 35.0 18.5 36.3 22.3 34.1C25.0 32.5 26.5 29.6 26.3 26.6C25.4 28.9 23.1 30.5 20.5 30.3C17.7 30.1 15.6 27.7 15.7 24.8C15.8 22.9 16.9 21.2 18.5 20.3C16.3 20.1 14.1 20.8 12.5 22.3C10.0 24.6 9.7 28.2 11.4 31.2Z" fill="#f8fafc"/>
 </svg>

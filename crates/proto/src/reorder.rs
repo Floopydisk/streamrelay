@@ -72,6 +72,13 @@ impl ReorderBuffer {
         self.next_expected_seq
     }
 
+    /// Resets sequence synchronization for a fresh encoder session while preserving lifetime counters.
+    pub fn reset(&mut self) {
+        self.next_expected_seq = None;
+        self.pending.clear();
+        self.recent_emitted.clear();
+    }
+
     /// Inserts a received packet payload at `seq_no` and returns all newly ready payloads in order.
     pub fn push(&mut self, seq_no: u64, payload: Bytes, now: Instant) -> Vec<Bytes> {
         let mut ready = Vec::new();

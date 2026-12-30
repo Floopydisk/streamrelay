@@ -111,11 +111,59 @@ pub fn enumerate_interfaces(exclusions: &ExclusionConfig) -> Vec<DetectedInterfa
     out
 }
 
-/// Live bound UDP socket paired with its numeric wire `wan_id` and configured bind IP.
+/// Resolves the concrete bind IPv4 for a WAN config, honoring explicit IPs and automatically
+/// matching `interface_name` against live non-Dante NICs when `local_ip` is `"0.0.0.0"`.
+/// Returns `None` if the target interface is locked by Dante audio isolation.
+pub fn resolve_wan_bind_ip(
+    wan: &WanConfig,
+    detected_nics: &[DetectedInterface],
+    exclusions: &ExclusionConfig,
+) -> Option<String> {
+    let lower_iface = wan.interface_name.to_ascii_lowercase();
+    if exclusions
+        .dante_interface_keywords
+        .iter()
+        .any(|kw| lower_iface.contains(&kw.to_ascii_lowercase()))
+    {
+        warn!(
+            wan_id = %wan.id,
+            iface = %wan.interface_name,
+            "refusing to bind WAN socket on Dante-excluded audio interface"
+        );
+        return None;
+    }
+
+    let configured = wan.local_ip.trim();
+    if !configured.is_empty() && configured != "0.0.0.0" {
+        if let Ok(ip) = configured.parse::<Ipv4Addr>() {
+            if ip.is_link_local() {
+                warn!(
+                    wan_id = %wan.id,
+                    ip = %configured,
+                    "refusing to bind WAN socket on link-local 169.254/16 address (Dante/APIPA)"
+                );
+                return None;
+            }
+            return Some(configured.to_string());
+        }
+    }
+
+    // Auto-resolve interface IPv4 by matching adapter name (non-Dante only)
+    if let Some(nic) = detected_nics.iter().find(|n| {
+        !n.is_dante_excluded && n.name.eq_ignore_ascii_case(wan.interface_name.trim())
+    }) {
+        return Some(nic.ipv4.clone());
+    }
+
+    Some("0.0.0.0".to_string())
+}
+
+/// Live bound UDP socket paired with its numeric wire `wan_id` and effective bind IP.
 pub struct BoundWanSocket {
     pub wan_id: String,
     pub wire_wan_id: u16,
-    pub local_ip: String,
+    pub configured_ip: String,
+    pub effective_bind_ip: String,
     pub socket: Arc<UdpSocket>,
 }
 
@@ -126,6 +174,12 @@ pub struct WanSocketPool {
     sockets: HashMap<String, BoundWanSocket>,
     next_wire_id: u16,
     wire_id_map: HashMap<String, u16>,
+}
+
+impl Default for WanSocketPool {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WanSocketPool {
@@ -148,13 +202,20 @@ impl WanSocketPool {
             .collect()
     }
 
-    /// Reconciles active WAN sockets in place against the latest live `WanConfig` list.
-    /// Returns `(added_ids, removed_ids)`.
-    pub fn reconcile(&mut self, wans: &[WanConfig]) -> (Vec<String>, Vec<String>) {
-        let mut desired: HashMap<&str, &WanConfig> = HashMap::new();
+    /// Reconciles active WAN sockets in place against the latest live `WanConfig` list
+    /// and detected host NICs. Returns `(added_ids, removed_ids)`.
+    pub fn reconcile(
+        &mut self,
+        wans: &[WanConfig],
+        detected_nics: &[DetectedInterface],
+        exclusions: &ExclusionConfig,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut desired: HashMap<&str, (&WanConfig, String)> = HashMap::new();
         for w in wans {
             if w.enabled {
-                desired.insert(w.id.as_str(), w);
+                if let Some(bind_ip) = resolve_wan_bind_ip(w, detected_nics, exclusions) {
+                    desired.insert(w.id.as_str(), (w, bind_ip));
+                }
             }
         }
 
@@ -163,10 +224,9 @@ impl WanSocketPool {
         for id in existing_ids {
             let needs_drop = match desired.get(id.as_str()) {
                 None => true,
-                Some(cfg) => self
-                    .sockets
-                    .get(&id)
-                    .is_some_and(|bound| bound.local_ip != cfg.local_ip),
+                Some((cfg, target_bind)) => self.sockets.get(&id).is_some_and(|bound| {
+                    bound.configured_ip != cfg.local_ip || bound.effective_bind_ip != *target_bind
+                }),
             };
             if needs_drop {
                 self.sockets.remove(&id);
@@ -179,18 +239,25 @@ impl WanSocketPool {
             if !w.enabled || self.sockets.contains_key(&w.id) {
                 continue;
             }
+            let Some((_, target_bind)) = desired.get(w.id.as_str()) else {
+                continue;
+            };
             let wire_id = *self.wire_id_map.entry(w.id.clone()).or_insert_with(|| {
                 let id = self.next_wire_id;
                 self.next_wire_id = self.next_wire_id.wrapping_add(1).max(1);
                 id
             });
 
-            match bind_wan_udp_socket(&w.local_ip) {
+            match bind_wan_udp_socket(target_bind) {
                 Ok(sock) => {
+                    let actual_ip = sock
+                        .local_addr()
+                        .map(|a| a.ip().to_string())
+                        .unwrap_or_else(|_| target_bind.clone());
                     info!(
                         wan_id = %w.id,
                         name = %w.name,
-                        bind_ip = %w.local_ip,
+                        bind_ip = %actual_ip,
                         wire_wan_id = wire_id,
                         "bound WAN socket live"
                     );
@@ -199,7 +266,8 @@ impl WanSocketPool {
                         BoundWanSocket {
                             wan_id: w.id.clone(),
                             wire_wan_id: wire_id,
-                            local_ip: w.local_ip.clone(),
+                            configured_ip: w.local_ip.clone(),
+                            effective_bind_ip: actual_ip,
                             socket: Arc::new(sock),
                         },
                     );
@@ -208,8 +276,8 @@ impl WanSocketPool {
                 Err(err) => {
                     warn!(
                         wan_id = %w.id,
-                        bind_ip = %w.local_ip,
-                        "failed to bind WAN socket on configured IP ({err:#}); falling back to 0.0.0.0"
+                        bind_ip = %target_bind,
+                        "failed to bind WAN socket on '{target_bind}' ({err:#}); falling back to 0.0.0.0"
                     );
                     if let Ok(sock) = bind_wan_udp_socket("0.0.0.0") {
                         self.sockets.insert(
@@ -217,7 +285,8 @@ impl WanSocketPool {
                             BoundWanSocket {
                                 wan_id: w.id.clone(),
                                 wire_wan_id: wire_id,
-                                local_ip: w.local_ip.clone(),
+                                configured_ip: w.local_ip.clone(),
+                                effective_bind_ip: "0.0.0.0".into(),
                                 socket: Arc::new(sock),
                             },
                         );
@@ -232,9 +301,7 @@ impl WanSocketPool {
 }
 
 fn bind_wan_udp_socket(local_ip: &str) -> Result<UdpSocket> {
-    let ip: Ipv4Addr = local_ip
-        .parse()
-        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let ip: Ipv4Addr = local_ip.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
     let addr = SocketAddr::from((ip, 0));
     let raw = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("creating WAN UDP socket")?;
@@ -276,5 +343,47 @@ mod tests {
             41000,
             &excl
         ));
+    }
+
+    #[test]
+    fn refuses_dante_nic_binding_and_resolves_adapter_ip() {
+        let excl = AgentConfig::default().exclusions;
+        let nics = vec![
+            DetectedInterface {
+                name: "Ethernet".into(),
+                ipv4: "192.168.10.24".into(),
+                is_dante_excluded: false,
+                exclusion_reason: String::new(),
+            },
+            DetectedInterface {
+                name: "Dante Audio VLAN".into(),
+                ipv4: "169.254.18.40".into(),
+                is_dante_excluded: true,
+                exclusion_reason: "Dante".into(),
+            },
+        ];
+
+        let lifi = WanConfig {
+            id: "lifi".into(),
+            name: "Lifi".into(),
+            interface_name: "Ethernet".into(),
+            local_ip: "0.0.0.0".into(),
+            enabled: true,
+            priority: 1,
+        };
+        assert_eq!(
+            resolve_wan_bind_ip(&lifi, &nics, &excl).as_deref(),
+            Some("192.168.10.24")
+        );
+
+        let dante_wan = WanConfig {
+            id: "bad".into(),
+            name: "Dante".into(),
+            interface_name: "Dante Audio VLAN".into(),
+            local_ip: "169.254.18.40".into(),
+            enabled: true,
+            priority: 9,
+        };
+        assert!(resolve_wan_bind_ip(&dante_wan, &nics, &excl).is_none());
     }
 }

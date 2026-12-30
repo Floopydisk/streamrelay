@@ -1,9 +1,4 @@
-mod config_watcher;
-mod dataplane;
-mod iface;
-mod process;
-mod state;
-
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,8 +10,9 @@ use steering::{LinkHealthState, SteeringMode, WanRole};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-
-use crate::state::{AgentConfig, ControlCommand, LiveSnapshot, RuntimeState};
+use win_agent::app_icons::NativeIconCache;
+use win_agent::state::{AgentConfig, ControlCommand, LiveSnapshot, RuntimeState};
+use win_agent::{config_watcher, dataplane};
 
 slint::include_modules!();
 
@@ -52,7 +48,7 @@ fn main() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // Background Tokio runtime powers the zero-restart dataplane, UDP probing,
-    // local stream ingests, and win-agent.toml file watcher.
+    // bidirectional local stream ingests, and win-agent.toml file watcher.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("stream-bond-rt")
@@ -91,6 +87,18 @@ fn main() -> Result<()> {
     let mut snap_rx = state.subscribe_snapshots();
     let mut bridge_shutdown = shutdown_rx.clone();
 
+    thread_local! {
+        static ICON_CACHE: RefCell<NativeIconCache> = RefCell::new(NativeIconCache::default());
+    }
+
+    // Push initial snapshot immediately before loop starts
+    let first_snap = snap_rx.borrow_and_update().clone();
+    if !first_snap.relay_endpoint.is_empty() {
+        ICON_CACHE.with(|cache| {
+            apply_snapshot_to_ui(&ui, &first_snap, &mut cache.borrow_mut());
+        });
+    }
+
     rt.spawn(async move {
         loop {
             tokio::select! {
@@ -107,7 +115,9 @@ fn main() -> Result<()> {
                     let weak = ui_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(window) = weak.upgrade() {
-                            apply_snapshot_to_ui(&window, &snap);
+                            ICON_CACHE.with(|cache| {
+                                apply_snapshot_to_ui(&window, &snap, &mut cache.borrow_mut());
+                            });
                         }
                     });
                 }
@@ -174,6 +184,15 @@ fn wire_ui_callbacks(ui: &MainWindow, cmd_tx: mpsc::Sender<ControlCommand>) {
     }
     {
         let tx = cmd_tx.clone();
+        logic.on_reorder_wan(move |wan_id, move_up| {
+            let _ = tx.try_send(ControlCommand::ReorderWan {
+                wan_id: wan_id.to_string(),
+                move_up,
+            });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
         logic.on_toggle_wan_enabled(move |wan_id, enabled| {
             let _ = tx.try_send(ControlCommand::ToggleWanEnabled {
                 wan_id: wan_id.to_string(),
@@ -218,6 +237,23 @@ fn wire_ui_callbacks(ui: &MainWindow, cmd_tx: mpsc::Sender<ControlCommand>) {
     }
     {
         let tx = cmd_tx.clone();
+        logic.on_update_policy_thresholds(move |loss, rtt, missed, recovery, tier2| {
+            let loss_failover_pct = loss.trim().parse::<f64>().unwrap_or(4.0);
+            let rtt_failover_ms = rtt.trim().parse::<f64>().unwrap_or(180.0);
+            let missed_probes_down = missed.trim().parse::<u32>().unwrap_or(3);
+            let recovery_stability_secs = recovery.trim().parse::<u64>().unwrap_or(8);
+            let tier2_max_kbps = tier2.trim().parse::<u64>().unwrap_or(25_000);
+            let _ = tx.try_send(ControlCommand::UpdatePolicyThresholds {
+                loss_failover_pct,
+                rtt_failover_ms,
+                missed_probes_down,
+                recovery_stability_secs,
+                tier2_max_kbps,
+            });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
         logic.on_refresh_interfaces(move || {
             let _ = tx.try_send(ControlCommand::RefreshInterfaces);
         });
@@ -236,10 +272,15 @@ fn wire_ui_callbacks(ui: &MainWindow, cmd_tx: mpsc::Sender<ControlCommand>) {
     }
 }
 
-fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot) {
+fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot, icon_cache: &mut NativeIconCache) {
     let data = ui.global::<AppData>();
 
     data.set_relay_endpoint(snap.relay_endpoint.clone().into());
+    data.set_relay_connected(snap.relay_connected);
+    if !snap.system_status_label.is_empty() {
+        data.set_system_status_label(snap.system_status_label.clone().into());
+        data.set_system_status_tone(snap.system_status_tone.clone().into());
+    }
     data.set_steering_mode(
         match snap.steering_mode {
             SteeringMode::PrimarySecondarySplit => "split",
@@ -258,28 +299,46 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot) {
             .into(),
     );
     data.set_total_bitrate_text(format_bitrate(snap.total_outbound_kbps).into());
+    data.set_total_inbound_text(format_bitrate(snap.total_inbound_kbps).into());
     data.set_config_revision(snap.config_revision as i32);
     data.set_dante_excluded_nics(snap.dante_excluded_interfaces as i32);
     data.set_dante_excluded_procs(snap.dante_excluded_processes as i32);
+    data.set_dante_bypassed_frames(snap.dante_bypassed_frames as i32);
+    data.set_dante_processes_text(snap.dante_processes_list.join(", ").into());
+    data.set_dante_ports_text(
+        snap.dante_ports_list
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+            .into(),
+    );
+    data.set_local_cidrs_text(snap.local_lan_cidrs_list.join(", ").into());
+
+    data.set_policy_loss_failover(format!("{:.1}", snap.policy_loss_failover_pct).into());
+    data.set_policy_rtt_failover(format!("{:.0}", snap.policy_rtt_failover_ms).into());
+    data.set_policy_missed_down(snap.policy_missed_probes_down.to_string().into());
+    data.set_policy_recovery_secs(snap.policy_recovery_stability_secs.to_string().into());
+    data.set_policy_tier2_kbps(snap.policy_tier2_max_kbps.to_string().into());
 
     let wan_items: Vec<WanItem> = snap
         .wans
         .iter()
         .map(|w| {
             let (status_label, status_tone) = match (w.role, w.health) {
-                (WanRole::Disabled, _) => ("DISABLED", "muted"),
-                (WanRole::Down, _) | (_, LinkHealthState::Down) => ("DOWN", "alert"),
-                (WanRole::PrimaryActive, _) => ("PRIMARY ACTIVE", "ok"),
-                (WanRole::FailoverActive, _) => ("FAILOVER ACTIVE", "warn"),
-                (WanRole::PrimaryRecovering, _) => ("RECOVERING", "warn"),
-                (WanRole::Degraded, _) | (_, LinkHealthState::Degraded) => ("DEGRADED", "warn"),
-                (WanRole::StandbySecondary, _) => ("STANDBY · TIER 2", "cyan"),
+                (WanRole::Disabled, _) => ("Disabled", "muted"),
+                (WanRole::Down, _) | (_, LinkHealthState::Down) => ("Down", "alert"),
+                (WanRole::PrimaryActive, _) => ("Primary Active", "ok"),
+                (WanRole::FailoverActive, _) => ("Failover Active", "warn"),
+                (WanRole::PrimaryRecovering, _) => ("Recovering", "warn"),
+                (WanRole::Degraded, _) | (_, LinkHealthState::Degraded) => ("Degraded", "warn"),
+                (WanRole::StandbySecondary, _) => ("Standby · Tier 2", "cyan"),
             };
             WanItem {
                 id: w.id.clone().into(),
                 name: w.name.clone().into(),
                 interface_name: w.interface_name.clone().into(),
-                local_ip: w.local_ip.clone().into(),
+                local_ip: w.effective_bind_ip.clone().into(),
                 enabled: w.enabled,
                 is_primary: w.is_configured_primary,
                 is_secondary: w.is_configured_secondary,
@@ -302,6 +361,23 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot) {
         })
         .collect();
     data.set_wans(ModelRc::from(Rc::new(VecModel::from(wan_items))));
+
+    let ingest_items: Vec<IngestItem> = snap
+        .ingests
+        .iter()
+        .map(|ing| IngestItem {
+            stream_id: ing.stream_id as i32,
+            name: ing.name.clone().into(),
+            protocol: ing.protocol.clone().into(),
+            listen_addr: ing.listen_addr.clone().into(),
+            app_exe: ing.app_exe.clone().into(),
+            is_tier1: ing.is_tier1,
+            active_wan: ing.active_wan.clone().into(),
+            tx_packets: ing.tx_packets as i32,
+            rx_packets: ing.rx_packets as i32,
+        })
+        .collect();
+    data.set_ingests(ModelRc::from(Rc::new(VecModel::from(ingest_items))));
 
     let nic_items: Vec<NicCandidate> = snap
         .detected_nics
@@ -329,14 +405,21 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot) {
                 "mixlr"
             } else if lower.contains("sam") {
                 "sam"
+            } else if lower.contains("vlc") {
+                "vlc"
             } else {
                 "custom"
             };
+            let native_icon = icon_cache.get_or_extract(&a.exe_path);
+            let has_native_icon = native_icon.is_some();
             AppItem {
                 display_name: a.display_name.clone().into(),
                 exe_name: a.exe_name.clone().into(),
+                exe_path: a.exe_path.clone().into(),
                 category: a.category.clone().into(),
                 icon_kind: icon_kind.into(),
+                native_icon: native_icon.unwrap_or_default(),
+                has_native_icon,
                 tunneled: a.tunneled,
                 running: a.running,
                 pid_count: a.pid_count as i32,
@@ -357,7 +440,7 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &LiveSnapshot) {
     let ev_items: Vec<EventItem> = snap
         .events
         .iter()
-        .take(8)
+        .take(40)
         .map(|e| EventItem {
             timestamp: e.timestamp.clone().into(),
             severity: e.severity.clone().into(),
