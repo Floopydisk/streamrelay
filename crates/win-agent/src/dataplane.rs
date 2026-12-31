@@ -12,7 +12,8 @@ use proto::{
     encode_packet_auth, encode_probe_payload,
 };
 use steering::{
-    LinkHealthState, PrioritySteeringQueue, QueueConfig, QueuedPacket, SteeringPolicy, WanRole,
+    LinkHealthState, PrioritySteeringQueue, QueueConfig, QueuedPacket, SteeringMode,
+    SteeringPolicy, WanRole,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
