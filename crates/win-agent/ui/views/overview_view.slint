@@ -143,7 +143,9 @@ export component OverviewView inherits VerticalLayout {
                         spacing: 1px;
                         Text { text: "1. Broadcast Apps"; font-size: 11px; color: Theme.text-tertiary; }
                         Text {
-                            text: "\{AppData.apps.length} configured · \{AppData.capture-transparent-active ? \"WinDivert\" : \"Proxy\"}";
+                            text: AppData.capture-transparent-active
+                                ? "\{AppData.apps.length} configured · WinDivert"
+                                : "\{AppData.apps.length} configured · Proxy";
                             font-size: Theme.font-caption;
                             font-weight: 600;
                             color: Theme.text-primary;
