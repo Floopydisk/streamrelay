@@ -1,6 +1,7 @@
 name: Release Artifacts & Docker
 
 on:
+  pull_request:
   push:
     tags:
       - "v*"
@@ -16,7 +17,7 @@ permissions:
 
 concurrency:
   group: release-artifacts-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,20 +29,19 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || '' }}
 
       - name: Verify Git tag matches [workspace.package] version
         id: meta
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
-          VERSION="${TAG#v}"
           CARGO_VERSION="$(awk '
             /^\[workspace\.package\]/{ in_pkg=1; next }
             /^\[/{ in_pkg=0 }
@@ -54,9 +54,21 @@ jobs:
             echo "::error::Could not parse [workspace.package] version from Cargo.toml"
             exit 1
           fi
-          if [[ "${VERSION}" != "${CARGO_VERSION}" ]]; then
-            echo "::error::Tag '${TAG}' (version ${VERSION}) does not match Cargo.toml workspace version (${CARGO_VERSION})"
-            exit 1
+
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            TAG="v${CARGO_VERSION}"
+            VERSION="${CARGO_VERSION}"
+            CHECKOUT_REF=""
+            echo "PR build verification for workspace version ${CARGO_VERSION} (release publish & GHCR push skipped)"
+          else
+            TAG="${{ inputs.tag || github.ref_name }}"
+            VERSION="${TAG#v}"
+            CHECKOUT_REF="${TAG}"
+            if [[ "${VERSION}" != "${CARGO_VERSION}" ]]; then
+              echo "::error::Tag '${TAG}' (version ${VERSION}) does not match Cargo.toml workspace version (${CARGO_VERSION})"
+              exit 1
+            fi
+            echo "Verified lockstep release ${TAG} (workspace version ${CARGO_VERSION})"
           fi
 
           IS_PRERELEASE="false"
@@ -66,18 +78,18 @@ jobs:
 
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "checkout_ref=${CHECKOUT_REF}" >> "${GITHUB_OUTPUT}"
           echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
-          echo "Verified lockstep release ${TAG} (workspace version ${CARGO_VERSION}, prerelease=${IS_PRERELEASE})"
 
   build-windows:
     name: Build Windows x64 Client, Installer & Relay
     needs: verify-tag
     runs-on: windows-latest
     steps:
-      - name: Checkout tag
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.verify-tag.outputs.tag }}
+          ref: ${{ needs.verify-tag.outputs.checkout_ref }}
 
       - name: Install Rust toolchain (x86_64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@stable
@@ -140,10 +152,10 @@ jobs:
     needs: verify-tag
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout tag
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.verify-tag.outputs.tag }}
+          ref: ${{ needs.verify-tag.outputs.checkout_ref }}
 
       - name: Install Rust toolchain (x86_64-unknown-linux-gnu)
         uses: dtolnay/rust-toolchain@stable
@@ -201,6 +213,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Upload artifacts and SHA256SUMS to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.verify-tag.outputs.tag }}
@@ -217,15 +230,16 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Checkout tag
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.verify-tag.outputs.tag }}
+          ref: ${{ needs.verify-tag.outputs.checkout_ref }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry (GHCR)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -249,7 +263,7 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: true
+          push: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '') }}
           tags: ${{ steps.docker_meta.outputs.tags }}
           labels: ${{ steps.docker_meta.outputs.labels }}
           cache-from: type=gha
