@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.5](https://github.com/Floopydisk/streamrelay/compare/v0.1.4...v0.1.5) (2026-12-31)
+
+
+### Features
+
+* **linux-relay:** add WAN observation and stream reset handling ([e397912](https://github.com/Floopydisk/streamrelay/commit/e397912c6479c8ca67cc831f2fab3fd29311bed8))
+
+
+### Refactoring
+
+* **win-agent:** simplify address caching and DNS lookup logic ([8f818bf](https://github.com/Floopydisk/streamrelay/commit/8f818bf582165bdcf95e6a81064ed9f9ef927d4b))
+
 ## [0.1.4](https://github.com/Floopydisk/streamrelay/compare/v0.1.3...v0.1.4) (2026-12-31)
 
 
