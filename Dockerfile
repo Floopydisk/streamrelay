@@ -51,15 +51,21 @@ COPY --chown=nonroot:nonroot config/linux-relay.toml /etc/streambond/linux-relay
 # Configure via environment variables without shell or filesystem access:
 #   STREAM_BOND_AUTH_TOKEN="<your-secret>"  (or "auto" to generate & print on startup)
 #   STREAM_BOND_BIND_ADDR="0.0.0.0:41000"
+#   STREAM_BOND_HEALTH_ADDR="0.0.0.0:41001" (HTTP GET /health, /healthz, /readyz; set "disabled" to turn off)
 #   STREAM_BOND_MAX_WINDOW="2048"
 #   STREAM_BOND_MAX_JITTER_MS="60"
 ENV STREAM_BOND_CONFIG="/etc/streambond/linux-relay.toml" \
     STREAM_BOND_BIND_ADDR="0.0.0.0:41000" \
+    STREAM_BOND_HEALTH_ADDR="0.0.0.0:41001" \
     STREAM_BOND_AUTH_TOKEN=""
 
 EXPOSE 41000/udp
+EXPOSE 41001/tcp
 
 USER nonroot:nonroot
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/stream-bond-relay", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/stream-bond-relay"]
 CMD ["--config", "/etc/streambond/linux-relay.toml"]

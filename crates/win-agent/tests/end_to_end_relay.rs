@@ -5,7 +5,7 @@ use std::time::Duration;
 use linux_relay::{
     IngressConfig, RelayConfig, ReorderSection,
     forwarder::{ForwardProtocol, TargetConfig},
-    start_relay,
+    probe_health_endpoint, start_relay,
 };
 use steering::SteeringMode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -120,6 +120,7 @@ async fn end_to_end_auth_bidirectional_failover_remote_castr_hotload_and_proxy()
     let relay_cfg = RelayConfig {
         ingress: IngressConfig {
             bind_addr: "127.0.0.1:0".into(),
+            health_bind_addr: Some("127.0.0.1:0".into()),
             auth_token: shared_secret.clone(),
             socket_recv_buffer_bytes: 1024 * 1024,
             socket_send_buffer_bytes: 1024 * 1024,
@@ -147,6 +148,21 @@ async fn end_to_end_auth_bidirectional_failover_remote_castr_hotload_and_proxy()
         ],
     };
     let running_relay = start_relay(relay_cfg, relay_sd_rx).await.unwrap();
+
+    // Verify HTTP /health endpoint responds 200 OK with expected telemetry JSON
+    let health_addr = running_relay
+        .health_addr
+        .expect("health server should bind when health_bind_addr is set");
+    let health_body = tokio::task::spawn_blocking(move || {
+        probe_health_endpoint(&health_addr.to_string())
+    })
+    .await
+    .unwrap()
+    .expect("relay HTTP /health probe should return 200 OK");
+    assert!(
+        health_body.contains("\"status\":\"ok\"") && health_body.contains("\"auth_enabled\":true"),
+        "unexpected health response: {health_body}"
+    );
 
     // 3. Start REAL win-agent dataplane connected with matching auth_token
     let udp_ingest_port = free_udp_port().await;

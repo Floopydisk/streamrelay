@@ -49,13 +49,16 @@ export function DeploymentSection() {
   --name stream-bond-relay \\
   --restart unless-stopped \\
   -p 41000:41000/udp \\
+  -p 41001:41001/tcp \\
   -e STREAM_BOND_AUTH_TOKEN="${resolvedToken}" \\
   -e STREAM_BOND_BIND_ADDR="0.0.0.0:41000" \\
+  -e STREAM_BOND_HEALTH_ADDR="0.0.0.0:41001" \\
   ghcr.io/floopydisk/stream-bond-relay:latest`;
 
   const dockerEnvBlock = `# Paste into Coolify, Portainer, Railway, or .env (zero shell/file access required)
 STREAM_BOND_AUTH_TOKEN=${resolvedToken}
 STREAM_BOND_BIND_ADDR=0.0.0.0:41000
+STREAM_BOND_HEALTH_ADDR=0.0.0.0:41001
 STREAM_BOND_MAX_JITTER_MS=60`;
 
   const activeInstallCommand =

@@ -7,8 +7,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use linux_relay::{
-    LiveRelayController, RelayConfig, print_startup_auth_notice, resolve_config_path,
-    spawn_relay_config_watcher, start_relay_with_options,
+    LiveRelayController, RelayConfig, parse_optional_health_addr, print_startup_auth_notice,
+    probe_health_endpoint, resolve_config_path, spawn_relay_config_watcher,
+    start_relay_with_options,
 };
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -35,6 +36,14 @@ struct Cli {
     /// Optional pre-shared auth token override (or "auto" to generate one; or set STREAM_BOND_AUTH_TOKEN)
     #[arg(long)]
     auth_token: Option<String>,
+
+    /// Optional override for the HTTP health check bind address (or set STREAM_BOND_HEALTH_ADDR, or "disabled")
+    #[arg(long)]
+    health_bind: Option<String>,
+
+    /// Probe the running relay HTTP health endpoint and exit 0 if healthy (used by Docker HEALTHCHECK)
+    #[arg(long)]
+    healthcheck: bool,
 
     /// Validate configuration and exit
     #[arg(long)]
@@ -92,6 +101,28 @@ fn main() -> Result<()> {
 
     let config_path = resolve_config_path(cli.config, DEFAULT_CONFIG_PATH);
 
+    if cli.healthcheck {
+        let probe_addr = cli
+            .health_bind
+            .as_deref()
+            .and_then(parse_optional_health_addr)
+            .or_else(|| {
+                std::env::var("STREAM_BOND_HEALTH_ADDR")
+                    .ok()
+                    .as_deref()
+                    .and_then(parse_optional_health_addr)
+            })
+            .or_else(|| {
+                RelayConfig::load_with_env_overrides(&config_path, None, None, None)
+                    .ok()
+                    .and_then(|l| l.config.ingress.health_bind_addr)
+            })
+            .unwrap_or_else(|| "127.0.0.1:41001".into());
+        let body = probe_health_endpoint(&probe_addr)?;
+        println!("{body}");
+        return Ok(());
+    }
+
     if cli.service {
         #[cfg(windows)]
         {
@@ -99,6 +130,7 @@ fn main() -> Result<()> {
                 config_path,
                 cli.bind,
                 cli.auth_token,
+                cli.health_bind,
             );
         }
         #[cfg(not(windows))]
@@ -111,12 +143,14 @@ fn main() -> Result<()> {
         &config_path,
         cli.bind.as_deref(),
         cli.auth_token.as_deref(),
+        cli.health_bind.as_deref(),
     )?;
     let config = loaded.config.clone();
 
     if cli.validate_config {
         info!(
             bind = %config.ingress.bind_addr,
+            health_bind = config.ingress.health_bind_addr.as_deref().unwrap_or("disabled"),
             targets = config.targets.len(),
             auth_enabled = !config.ingress.auth_token.is_empty(),
             auth_source = loaded.auth_source,
@@ -166,8 +200,12 @@ fn main() -> Result<()> {
 
         info!(
             local_addr = %running.local_addr,
+            health_addr = running
+                .health_addr
+                .map(|a| format!("http://{a}/health"))
+                .unwrap_or_else(|| "disabled".into()),
             config = %config_path.display(),
-            "stream-bond cloud relay active (remote RPC + env/disk reload armed)"
+            "stream-bond cloud relay active (remote RPC + health endpoint + env/disk reload armed)"
         );
 
         wait_for_signals(Arc::clone(&running.controller)).await;

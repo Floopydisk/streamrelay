@@ -1,5 +1,6 @@
 pub mod aggregator;
 pub mod forwarder;
+pub mod health;
 pub mod receiver;
 
 use std::collections::hash_map::RandomState;
@@ -22,6 +23,7 @@ use tracing::{info, warn};
 
 use crate::aggregator::{AggregatorConfig, ReturnRouteTable, SharedStreamTelemetry, StreamAggregator};
 use crate::forwarder::{ForwardProtocol, ForwarderConfig, ForwarderPool, TargetConfig};
+pub use crate::health::{HealthSnapshot, probe_health_endpoint};
 use crate::receiver::{AdminDatagram, MultiPathReceiver, now_unix_us};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +37,9 @@ pub struct RelayConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngressConfig {
     pub bind_addr: String,
+    /// Optional HTTP health check bind address (e.g. `0.0.0.0:41001`) serving `/health`, `/healthz`, `/readyz`.
+    #[serde(default)]
+    pub health_bind_addr: Option<String>,
     /// Optional pre-shared key authenticating tunnel data, probes, and remote Castr admin RPCs.
     #[serde(default)]
     pub auth_token: String,
@@ -71,6 +76,7 @@ impl Default for IngressConfig {
     fn default() -> Self {
         Self {
             bind_addr: "0.0.0.0:41000".into(),
+            health_bind_addr: None,
             auth_token: String::new(),
             socket_recv_buffer_bytes: default_sock_buf(),
             socket_send_buffer_bytes: default_sock_buf(),
@@ -127,6 +133,7 @@ impl RelayConfig {
     ///
     /// Supported environment variables:
     /// - `STREAM_BOND_BIND_ADDR`: UDP ingress bind address (e.g. `0.0.0.0:41000`)
+    /// - `STREAM_BOND_HEALTH_ADDR`: HTTP health check bind address (e.g. `0.0.0.0:41001`, or `disabled`)
     /// - `STREAM_BOND_AUTH_TOKEN`: pre-shared auth token, or `auto` to generate one and print it to logs
     /// - `STREAM_BOND_AUTO_TOKEN`: `1` / `true` to auto-generate a token if none is configured
     /// - `STREAM_BOND_MAX_WINDOW`: reorder window size in packets (64..=16384)
@@ -137,6 +144,7 @@ impl RelayConfig {
         path: &Path,
         cli_bind: Option<&str>,
         cli_auth_token: Option<&str>,
+        cli_health_bind: Option<&str>,
     ) -> Result<LoadedRelayConfig> {
         let (mut config, config_exists_on_disk) = if path.exists() {
             let raw = std::fs::read_to_string(path)
@@ -145,7 +153,9 @@ impl RelayConfig {
                 .with_context(|| format!("failed to parse relay config {}", path.display()))?;
             (parsed, true)
         } else {
-            (RelayConfig::default(), false)
+            let mut defaults = RelayConfig::default();
+            defaults.ingress.health_bind_addr = Some("0.0.0.0:41001".into());
+            (defaults, false)
         };
 
         // Bind address precedence: CLI --bind > STREAM_BOND_BIND_ADDR > config file > default
@@ -157,6 +167,19 @@ impl RelayConfig {
         }
         if let Some(bind) = cli_bind.map(str::trim).filter(|s| !s.is_empty()) {
             config.ingress.bind_addr = bind.to_string();
+        }
+
+        // HTTP health bind precedence: CLI --health-bind > STREAM_BOND_HEALTH_ADDR > config file
+        config.ingress.health_bind_addr = config
+            .ingress
+            .health_bind_addr
+            .as_deref()
+            .and_then(parse_optional_health_addr);
+        if let Ok(env_health) = std::env::var("STREAM_BOND_HEALTH_ADDR") {
+            config.ingress.health_bind_addr = parse_optional_health_addr(&env_health);
+        }
+        if let Some(cli_health) = cli_health_bind {
+            config.ingress.health_bind_addr = parse_optional_health_addr(cli_health);
         }
 
         // Reorder tuning overrides
@@ -276,6 +299,20 @@ pub fn print_startup_auth_notice(loaded: &LoadedRelayConfig) {
             auth_source = loaded.auth_source,
             "pre-shared auth token loaded (zero-filesystem env/CLI override supported)"
         );
+    }
+}
+
+pub fn parse_optional_health_addr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "disabled" | "none" | "off" | "false" | "0"
+        )
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -415,6 +452,21 @@ fn now_epoch_ms() -> u64 {
 }
 
 impl LiveRelayController {
+    pub fn health_snapshot(&self) -> HealthSnapshot {
+        let cfg = self.config.read().unwrap().clone();
+        let active_streams = self.telemetry.snapshot_all().len();
+        HealthSnapshot {
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            config_revision: self.revision.load(Ordering::Relaxed),
+            bind_addr: cfg.ingress.bind_addr,
+            auth_enabled: !cfg.ingress.auth_token.is_empty(),
+            target_count: cfg.targets.len(),
+            active_streams,
+            max_window: cfg.reorder.max_window,
+            max_jitter_delay_ms: cfg.reorder.max_jitter_delay_ms,
+        }
+    }
+
     pub fn snapshot_status(&self, req_id: u64, ok: bool, message: String) -> RelayAdminResponse {
         let cfg = self.config.read().unwrap().clone();
         let mut streams = self.telemetry.snapshot_all();
@@ -638,6 +690,7 @@ pub fn spawn_relay_config_watcher(
 /// Handle to a running relay instance (useful for both CLI daemon and end-to-end tests).
 pub struct RunningRelay {
     pub local_addr: SocketAddr,
+    pub health_addr: Option<SocketAddr>,
     pub controller: Arc<LiveRelayController>,
     pub join_handle: tokio::task::JoinHandle<()>,
 }
@@ -700,6 +753,12 @@ pub async fn start_relay_with_options(
     };
     let (reorder_tx, reorder_rx) = watch::channel(initial_agg_cfg);
 
+    let health_bind_addr = config
+        .ingress
+        .health_bind_addr
+        .as_deref()
+        .and_then(parse_optional_health_addr);
+
     let controller = Arc::new(LiveRelayController {
         config_path,
         env_auth_override,
@@ -711,6 +770,14 @@ pub async fn start_relay_with_options(
         reorder_tx,
         telemetry: Arc::clone(&shared_telemetry),
     });
+
+    let (health_addr, health_task) = if let Some(ref bind) = health_bind_addr {
+        let (addr, task) =
+            health::spawn_health_server(bind, Arc::clone(&controller), shutdown_rx.clone()).await?;
+        (Some(addr), Some(task))
+    } else {
+        (None, None)
+    };
 
     let aggregator = StreamAggregator::new(
         initial_agg_cfg,
@@ -795,11 +862,15 @@ pub async fn start_relay_with_options(
         let _ = recv_task.await;
         let _ = agg_task.await;
         let _ = admin_task.await;
+        if let Some(task) = health_task {
+            let _ = task.await;
+        }
         info!("stream-bond relay tasks stopped cleanly");
     });
 
     Ok(RunningRelay {
         local_addr,
+        health_addr,
         controller,
         join_handle,
     })

@@ -3,6 +3,9 @@
 [ingress]
 # UDP listener receiving multi-path framed packets from Windows WAN links
 bind_addr = "0.0.0.0:41000"
+# Lightweight HTTP health check endpoint (GET /health, /healthz, /readyz) for Docker, Coolify & load balancers.
+# Override with STREAM_BOND_HEALTH_ADDR or set to "disabled" to turn off.
+health_bind_addr = "0.0.0.0:41001"
 # Optional pre-shared authentication token (must match [relay].auth_token in win-agent.toml).
 # Leave empty only on private/loopback testing; set a strong secret for public EC2/OCI hosts.
 auth_token = ""

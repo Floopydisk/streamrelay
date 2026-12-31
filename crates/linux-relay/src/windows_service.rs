@@ -26,6 +26,7 @@ struct ServiceLaunchParams {
     config_path: PathBuf,
     bind_override: Option<String>,
     auth_token_override: Option<String>,
+    health_bind_override: Option<String>,
 }
 
 #[derive(Default)]
@@ -82,11 +83,13 @@ pub fn run_windows_service(
     config_path: PathBuf,
     bind_override: Option<String>,
     auth_token_override: Option<String>,
+    health_bind_override: Option<String>,
 ) -> Result<()> {
     let _ = LAUNCH_PARAMS.set(ServiceLaunchParams {
         config_path,
         bind_override,
         auth_token_override,
+        health_bind_override,
     });
 
     let mut svc_name = wide_null(SERVICE_NAME);
@@ -202,6 +205,7 @@ fn run_service_runtime(handle_raw: usize) -> Result<()> {
         &params.config_path,
         params.bind_override.as_deref(),
         params.auth_token_override.as_deref(),
+        params.health_bind_override.as_deref(),
     )?;
     print_startup_auth_notice(&loaded);
     let config = loaded.config;
@@ -240,8 +244,12 @@ fn run_service_runtime(handle_raw: usize) -> Result<()> {
         report_status(handle_raw, SERVICE_RUNNING, ERROR_SUCCESS, 0, 0);
         info!(
             local_addr = %running.local_addr,
+            health_addr = running
+                .health_addr
+                .map(|a| format!("http://{a}/health"))
+                .unwrap_or_else(|| "disabled".into()),
             config = %params.config_path.display(),
-            "StreamBondRelay Windows Service running (live disk hot-reload + remote RPC armed)"
+            "StreamBondRelay Windows Service running (live disk hot-reload + health endpoint + remote RPC armed)"
         );
 
         loop {

@@ -296,19 +296,21 @@ journalctl -u stream-bond-relay.service -f`,
   --name stream-bond-relay \\
   --restart unless-stopped \\
   -p 41000:41000/udp \\
+  -p 41001:41001/tcp \\
   -e STREAM_BOND_AUTH_TOKEN="auto" \\
   -e STREAM_BOND_BIND_ADDR="0.0.0.0:41000" \\
+  -e STREAM_BOND_HEALTH_ADDR="0.0.0.0:41001" \\
   ghcr.io/floopydisk/stream-bond-relay:latest`,
-    reloadLabel: 'View auto-generated token in logs or reload mounted config',
-    reloadCommand: `# Read the printed STREAM_BOND_AUTH_TOKEN from startup logs:
-docker logs stream-bond-relay
-# Optional live reload if mounting -v $(pwd)/relay-config:/etc/streambond:
-docker kill -s HUP stream-bond-relay`,
+    reloadLabel: 'Check HTTP /health, view startup token in logs, or send SIGHUP',
+    reloadCommand: `# Verify live relay health JSON (also used by Docker HEALTHCHECK):
+curl -s http://localhost:41001/health
+# Read the printed STREAM_BOND_AUTH_TOKEN from startup logs:
+docker logs stream-bond-relay`,
     configPath: 'Env vars (STREAM_BOND_AUTH_TOKEN) or /etc/streambond/linux-relay.toml',
     highlights: [
       'Zero shell or filesystem access required — configure entirely via environment variables',
+      'Built-in HTTP /health, /healthz & /readyz endpoint on 41001/tcp + distroless HEALTHCHECK',
       'Set STREAM_BOND_AUTH_TOKEN=auto to auto-generate and log a copyable 32-char secret',
-      'Distroless non-root image with writable /etc/streambond for live remote Admin RPC updates',
     ],
   },
   {
@@ -468,6 +470,7 @@ Set-NetIPInterface -InterfaceAlias "Ethernet-Primary"   -AutomaticMetric Disable
       code: `# Provide your own key, or use "auto" to print a generated token in container logs
 STREAM_BOND_AUTH_TOKEN=auto
 STREAM_BOND_BIND_ADDR=0.0.0.0:41000
+STREAM_BOND_HEALTH_ADDR=0.0.0.0:41001
 STREAM_BOND_MAX_JITTER_MS=60
 # Optional pre-seeded targets: id=proto://host:port|Name;...
 STREAM_BOND_TARGETS=1=udp://ingest.castr.io:9000|Castr SRT`,
