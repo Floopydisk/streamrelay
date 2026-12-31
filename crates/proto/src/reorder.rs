@@ -18,7 +18,7 @@ pub struct ReorderConfig {
 }
 
 fn default_idle_resync() -> Duration {
-    Duration::from_secs(10)
+    Duration::from_secs(3)
 }
 
 impl Default for ReorderConfig {
@@ -26,7 +26,7 @@ impl Default for ReorderConfig {
         Self {
             max_window: 2048,
             max_jitter_delay: Duration::from_millis(60),
-            idle_resync_timeout: Duration::from_secs(10),
+            idle_resync_timeout: Duration::from_secs(3),
         }
     }
 }

@@ -60,6 +60,24 @@ impl ReturnRouteTable {
             .retain(|(_, _, ts)| now.saturating_duration_since(*ts) < Duration::from_secs(30));
     }
 
+    /// Updates cached client NAT source address across all active streams using `wan_id`
+    /// (invoked on authenticated PROBE packets so return SRT ACKs follow rotated WAN ports immediately).
+    pub fn observe_wan_addr(&self, wan_id: u16, src: SocketAddr, now: Instant) {
+        let Ok(mut map) = self.inner.write() else {
+            return;
+        };
+        for route in map.values_mut() {
+            if route.primary_wan_id == wan_id {
+                route.primary_src = src;
+                route.updated_at = now;
+            } else if let Some(slot) = route.backup_srcs.iter_mut().find(|(id, _, _)| *id == wan_id)
+            {
+                slot.1 = src;
+                slot.2 = now;
+            }
+        }
+    }
+
     pub fn return_targets(&self, stream_id: u32) -> Vec<(u16, SocketAddr)> {
         let Ok(map) = self.inner.read() else {
             return Vec::new();
@@ -72,7 +90,7 @@ impl ReturnRouteTable {
         if let Some((b_wan, b_addr, _)) = route
             .backup_srcs
             .iter()
-            .find(|(_, _, ts)| now.saturating_duration_since(*ts) < Duration::from_secs(5))
+            .find(|(_, _, ts)| now.saturating_duration_since(*ts) < Duration::from_secs(10))
         {
             out.push((*b_wan, *b_addr));
         }
@@ -147,8 +165,10 @@ impl StreamAggregator {
         shutdown: &mut watch::Receiver<bool>,
     ) {
         let mut flush_tick = tokio::time::interval(Duration::from_millis(10));
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut metrics_tick =
             tokio::time::interval(Duration::from_secs(self.config.metrics_interval_secs.max(1)));
+        metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
@@ -221,9 +241,10 @@ impl StreamAggregator {
                     wan_id,
                     epoch,
                     src = %dgram.src_addr,
-                    "received STREAM_RESET — resetting reorder sequence window for new session"
+                    "received STREAM_RESET — resetting reorder window and upstream session"
                 );
                 state.reorder.reset();
+                self.forwarders.reset_stream(stream_id).await;
             }
             if !flags.contains(PacketFlags::DATA) {
                 return;

@@ -729,6 +729,7 @@ pub async fn start_relay_with_options(
     let ingress_socket = receiver.shared_socket();
 
     let return_routes = Arc::new(ReturnRouteTable::default());
+    let receiver = receiver.with_return_routes(Arc::clone(&return_routes));
     let shared_telemetry = Arc::new(SharedStreamTelemetry::default());
     let (ingress_tx, ingress_rx) = mpsc::channel(8192);
     let (admin_tx, mut admin_rx) = mpsc::channel::<AdminDatagram>(128);

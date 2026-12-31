@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use proto::{MAX_PAYLOAD_LEN, PacketFlags, PacketHeader, TrafficTier, encode_packet_auth};
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
@@ -42,9 +43,14 @@ pub struct ForwarderConfig {
     pub targets: Vec<TargetConfig>,
 }
 
+enum ForwarderMsg {
+    Data(Bytes),
+    ResetSession,
+}
+
 struct ManagedForwarder {
     config: TargetConfig,
-    tx: mpsc::Sender<Bytes>,
+    tx: mpsc::Sender<ForwarderMsg>,
     shutdown_tx: watch::Sender<bool>,
     bytes_out: Arc<AtomicU64>,
     bytes_in: Arc<AtomicU64>,
@@ -154,7 +160,7 @@ impl ForwarderPool {
             map.get(&stream_id).map(|m| m.tx.clone())
         };
         if let Some(tx) = tx {
-            if tx.try_send(payload).is_err() {
+            if tx.try_send(ForwarderMsg::Data(payload)).is_err() {
                 warn!(stream_id, "outbound forwarder queue full; dropping frame");
             }
         } else {
@@ -162,8 +168,22 @@ impl ForwarderPool {
         }
     }
 
+    /// Resets the upstream transport session for `stream_id` (invoked on client `STREAM_RESET`
+    /// so reconnecting RTMP/SRT encoders start on a clean upstream socket without stale state).
+    pub async fn reset_stream(&self, stream_id: u32) {
+        let tx = {
+            let Ok(map) = self.entries.read() else {
+                return;
+            };
+            map.get(&stream_id).map(|m| m.tx.clone())
+        };
+        if let Some(tx) = tx {
+            let _ = tx.try_send(ForwarderMsg::ResetSession);
+        }
+    }
+
     fn spawn_managed(&self, target: TargetConfig) -> ManagedForwarder {
-        let (tx, rx) = mpsc::channel::<Bytes>(4096);
+        let (tx, rx) = mpsc::channel::<ForwarderMsg>(4096);
         let (local_sd_tx, local_sd_rx) = watch::channel(false);
         let bytes_out = Arc::new(AtomicU64::new(0));
         let bytes_in = Arc::new(AtomicU64::new(0));
@@ -253,30 +273,124 @@ async fn send_return_bytes(
     }
 }
 
-async fn resolve_cached_udp_target(
-    remote_addr: &str,
-    cache: &mut Option<(SocketAddr, Instant)>,
-) -> Option<SocketAddr> {
-    let now = Instant::now();
-    if let Some((addr, at)) = cache.as_ref() {
-        if now.saturating_duration_since(*at) < Duration::from_secs(30) {
-            return Some(*addr);
+#[cfg(windows)]
+fn disable_udp_connreset(raw_socket: std::os::windows::io::RawSocket) {
+    use windows_sys::Win32::Networking::WinSock::WSAIoctl;
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    let enable: u32 = 0;
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            raw_socket as usize,
+            SIO_UDP_CONNRESET,
+            (&enable as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
+}
+
+fn bind_outbound_udp_socket() -> Result<UdpSocket> {
+    let raw = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    raw.set_send_buffer_size(4 * 1024 * 1024).ok();
+    raw.set_recv_buffer_size(4 * 1024 * 1024).ok();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        disable_udp_connreset(raw.as_raw_socket());
+    }
+    raw.set_nonblocking(true)?;
+    let bind_addr: SocketAddr = "0.0.0.0:0".parse()?;
+    raw.bind(&bind_addr.into())?;
+    let std_sock: std::net::UdpSocket = raw.into();
+    Ok(UdpSocket::from_std(std_sock)?)
+}
+
+/// Non-blocking DNS cache for outbound UDP targets (e.g. Castr SRT ingest hostnames).
+/// Serves the last-known-good IP immediately while refreshing expired DNS asynchronously
+/// so transient DNS glitches never stall or drop live SRT forwarding.
+#[derive(Clone, Default)]
+struct UdpTargetResolver {
+    cached: Arc<RwLock<Option<(SocketAddr, Instant)>>>,
+    in_flight: Arc<AtomicBool>,
+}
+
+impl UdpTargetResolver {
+    async fn resolve_initial(&self, remote_addr: &str) -> Option<SocketAddr> {
+        if let Ok(addr) = remote_addr.parse::<SocketAddr>() {
+            if let Ok(mut g) = self.cached.write() {
+                *g = Some((addr, Instant::now()));
+            }
+            return Some(addr);
         }
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host(remote_addr),
+        )
+        .await;
+        if let Ok(Ok(mut addrs)) = res {
+            if let Some(addr) = addrs.find(|a| a.is_ipv4()) {
+                if let Ok(mut g) = self.cached.write() {
+                    *g = Some((addr, Instant::now()));
+                }
+                return Some(addr);
+            }
+        }
+        None
     }
-    if let Ok(addr) = remote_addr.parse::<SocketAddr>() {
-        *cache = Some((addr, now));
-        return Some(addr);
+
+    fn resolve_now(&self, remote_addr: &str) -> Option<SocketAddr> {
+        if let Ok(addr) = remote_addr.parse::<SocketAddr>() {
+            return Some(addr);
+        }
+        if let Ok(g) = self.cached.read() {
+            if let Some((addr, at)) = *g {
+                if at.elapsed() >= Duration::from_secs(30) {
+                    self.spawn_refresh(remote_addr.to_string());
+                }
+                return Some(addr);
+            }
+        }
+        self.spawn_refresh(remote_addr.to_string());
+        None
     }
-    let mut addrs = tokio::net::lookup_host(remote_addr).await.ok()?;
-    let addr = addrs.find(|a| a.is_ipv4()).or_else(|| None)?;
-    *cache = Some((addr, now));
-    Some(addr)
+
+    fn spawn_refresh(&self, remote_addr: String) {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let cached = Arc::clone(&self.cached);
+        let in_flight = Arc::clone(&self.in_flight);
+        tokio::spawn(async move {
+            let res = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::lookup_host(remote_addr.as_str()),
+            )
+            .await;
+            if let Ok(Ok(mut addrs)) = res {
+                if let Some(addr) = addrs.find(|a| a.is_ipv4()) {
+                    if let Ok(mut g) = cached.write() {
+                        *g = Some((addr, Instant::now()));
+                    }
+                }
+            }
+            in_flight.store(false, Ordering::Release);
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_udp_forwarder(
     target: TargetConfig,
-    mut rx: mpsc::Receiver<Bytes>,
+    mut rx: mpsc::Receiver<ForwarderMsg>,
     ingress_socket: Arc<UdpSocket>,
     return_routes: Arc<ReturnRouteTable>,
     auth_key: Arc<[u8]>,
@@ -285,7 +399,7 @@ async fn run_udp_forwarder(
     mut local_sd: watch::Receiver<bool>,
     mut global_sd: watch::Receiver<bool>,
 ) {
-    let sock = match UdpSocket::bind("0.0.0.0:0").await {
+    let mut sock = match bind_outbound_udp_socket() {
         Ok(s) => s,
         Err(err) => {
             warn!(target = %target.name, "failed to bind outbound UDP forwarder: {err}");
@@ -296,33 +410,65 @@ async fn run_udp_forwarder(
         stream_id = target.stream_id,
         target = %target.name,
         remote = %target.remote_addr,
-        "bidirectional UDP/SRT outbound forwarder ready (cached DNS)"
+        "bidirectional UDP/SRT outbound forwarder ready (non-blocking cached DNS, 4MB buffers)"
     );
 
-    let mut cached_remote: Option<(SocketAddr, Instant)> = None;
-    let _ = resolve_cached_udp_target(&target.remote_addr, &mut cached_remote).await;
+    let resolver = UdpTargetResolver::default();
+    let _ = resolver.resolve_initial(&target.remote_addr).await;
 
     let return_seq = AtomicU64::new(1);
-    let mut recv_buf = vec![0u8; 4096];
+    let mut recv_buf = vec![0u8; 65536];
+    let mut forwarded_in_session = false;
 
     loop {
         tokio::select! {
             _ = local_sd.changed() => { if *local_sd.borrow() { break; } }
             _ = global_sd.changed() => { if *global_sd.borrow() { break; } }
-            maybe_payload = rx.recv() => {
-                let Some(payload) = maybe_payload else { break; };
-                if let Some(dest) = resolve_cached_udp_target(&target.remote_addr, &mut cached_remote).await {
-                    match sock.send_to(&payload, dest).await {
-                        Ok(n) => { bytes_out.fetch_add(n as u64, Ordering::Relaxed); }
-                        Err(err) => {
-                            debug!(stream_id = target.stream_id, %dest, "UDP send error: {err}");
+            maybe_msg = rx.recv() => {
+                let Some(msg) = maybe_msg else { break; };
+                match msg {
+                    ForwarderMsg::ResetSession => {
+                        return_seq.store(1, Ordering::Relaxed);
+                        if forwarded_in_session {
+                            // Rebind outbound ephemeral UDP port so upstream SRT ingest (e.g. Castr)
+                            // treats the reconnecting encoder as a brand-new 5-tuple session.
+                            match bind_outbound_udp_socket() {
+                                Ok(new_sock) => {
+                                    sock = new_sock;
+                                    forwarded_in_session = false;
+                                    info!(
+                                        stream_id = target.stream_id,
+                                        target = %target.name,
+                                        "rebound outbound UDP forwarder port on STREAM_RESET"
+                                    );
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        stream_id = target.stream_id,
+                                        "failed to rebind UDP forwarder on reset ({err}); keeping existing socket"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ForwarderMsg::Data(payload) => {
+                        if let Some(dest) = resolver.resolve_now(&target.remote_addr) {
+                            match sock.send_to(&payload, dest).await {
+                                Ok(n) => {
+                                    forwarded_in_session = true;
+                                    bytes_out.fetch_add(n as u64, Ordering::Relaxed);
+                                }
+                                Err(err) => {
+                                    debug!(stream_id = target.stream_id, %dest, "UDP send error: {err}");
+                                }
+                            }
                         }
                     }
                 }
             }
             res = sock.recv_from(&mut recv_buf) => {
-                if let Ok((n, _src)) = res {
-                    if n > 0 {
+                match res {
+                    Ok((n, _src)) if n > 0 => {
                         send_return_bytes(
                             &ingress_socket,
                             &return_routes,
@@ -333,6 +479,16 @@ async fn run_udp_forwarder(
                             &recv_buf[..n],
                         ).await;
                     }
+                    Ok(_) => {}
+                    Err(err) => match err.kind() {
+                        std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted => continue,
+                        _ => {
+                            debug!(stream_id = target.stream_id, "transient outbound UDP recv_from error: {err}");
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    },
                 }
             }
         }
@@ -343,7 +499,7 @@ async fn run_udp_forwarder(
 #[allow(clippy::too_many_arguments)]
 async fn run_tcp_forwarder(
     target: TargetConfig,
-    mut rx: mpsc::Receiver<Bytes>,
+    mut rx: mpsc::Receiver<ForwarderMsg>,
     ingress_socket: Arc<UdpSocket>,
     return_routes: Arc<ReturnRouteTable>,
     auth_key: Arc<[u8]>,
@@ -384,14 +540,36 @@ async fn run_tcp_forwarder(
                     }
                 }
             }
-            maybe_payload = rx.recv() => {
-                let Some(payload) = maybe_payload else { break; };
+            maybe_msg = rx.recv() => {
+                let Some(msg) = maybe_msg else { break; };
+                let payload = match msg {
+                    ForwarderMsg::ResetSession => {
+                        return_seq.store(1, Ordering::Relaxed);
+                        if active_writer.take().is_some() {
+                            info!(
+                                stream_id = target.stream_id,
+                                remote = %target.remote_addr,
+                                "closed previous upstream TCP session on STREAM_RESET for fresh handshake"
+                            );
+                        }
+                        if let Some(h) = active_reader_task.take() {
+                            h.abort();
+                        }
+                        continue;
+                    }
+                    ForwarderMsg::Data(p) => p,
+                };
 
                 // Try up to 2 attempts so if a stale socket fails on write, we reconnect and retry the frame.
                 for attempt in 0..2 {
                     if active_writer.is_none() {
-                        match TcpStream::connect(&target.remote_addr).await {
-                            Ok(stream) => {
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            TcpStream::connect(&target.remote_addr),
+                        )
+                        .await
+                        {
+                            Ok(Ok(stream)) => {
                                 let _ = stream.set_nodelay(true);
                                 conn_gen = conn_gen.wrapping_add(1);
                                 let this_gen = conn_gen;
@@ -433,11 +611,20 @@ async fn run_tcp_forwarder(
                                 active_writer = Some(wr);
                                 active_reader_task = Some(reader);
                             }
-                            Err(err) => {
+                            Ok(Err(err)) => {
                                 debug!(
                                     stream_id = target.stream_id,
                                     remote = %target.remote_addr,
                                     "TCP connect failed ({err}); retrying after backoff"
+                                );
+                                tokio::time::sleep(backoff).await;
+                                break;
+                            }
+                            Err(_) => {
+                                warn!(
+                                    stream_id = target.stream_id,
+                                    remote = %target.remote_addr,
+                                    "TCP connect timed out after 5s; retrying after backoff"
                                 );
                                 tokio::time::sleep(backoff).await;
                                 break;

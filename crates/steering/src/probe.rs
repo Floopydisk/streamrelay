@@ -42,6 +42,8 @@ pub struct ProbeTracker {
     window: VecDeque<bool>,
     window_size: usize,
     consecutive_missed: u32,
+    consecutive_acked: u32,
+    was_down: bool,
     probes_sent: u64,
     probes_acked: u64,
     last_ack_at: Option<Instant>,
@@ -60,6 +62,8 @@ impl ProbeTracker {
             window: VecDeque::with_capacity(32),
             window_size: 20,
             consecutive_missed: 0,
+            consecutive_acked: 0,
+            was_down: false,
             probes_sent: 0,
             probes_acked: 0,
             last_ack_at: None,
@@ -71,6 +75,8 @@ impl ProbeTracker {
         self.enabled = enabled;
         if !enabled {
             self.consecutive_missed = 0;
+            self.consecutive_acked = 0;
+            self.was_down = false;
         }
     }
 
@@ -86,9 +92,25 @@ impl ProbeTracker {
     pub fn record_probe_ack(&mut self, rtt_ms: f64, now: Instant) {
         self.probes_acked += 1;
         self.consecutive_missed = 0;
+        self.consecutive_acked = self.consecutive_acked.saturating_add(1);
         self.last_ack_at = Some(now);
 
         let rtt = rtt_ms.max(0.1);
+        if self.was_down && self.consecutive_acked >= 3 {
+            // Link has cleanly recovered from a full outage (3 consecutive ACKs):
+            // clear pre-outage failure history so it enters normal hysteresis recovery
+            // immediately instead of remaining stuck Degraded for 10+ seconds.
+            self.was_down = false;
+            self.window.clear();
+            for _ in 0..3 {
+                self.window.push_back(true);
+            }
+            self.ewma_rtt_ms = Some(rtt);
+            self.jitter_ms = 0.0;
+            self.last_rtt_ms = Some(rtt);
+            return;
+        }
+
         if let Some(prev) = self.last_rtt_ms {
             let delta = (rtt - prev).abs();
             // RFC 3550 smoothed jitter estimator
@@ -106,7 +128,11 @@ impl ProbeTracker {
 
     /// Records a probe that timed out without an ACK from the relay.
     pub fn record_probe_timeout(&mut self) {
+        self.consecutive_acked = 0;
         self.consecutive_missed = self.consecutive_missed.saturating_add(1);
+        if self.consecutive_missed >= 3 {
+            self.was_down = true;
+        }
         self.push_outcome(false);
     }
 
@@ -266,5 +292,31 @@ mod tests {
         }
         assert_eq!(tracker.evaluate_health(4.0, 180.0, 3), LinkHealthState::Down);
         assert_eq!(tracker.quality_score(), 0.0);
+    }
+
+    #[test]
+    fn recovers_promptly_after_full_outage() {
+        let mut tracker = ProbeTracker::new("lifi", true);
+        let t0 = Instant::now();
+        for i in 0..5 {
+            tracker.record_probe_sent();
+            tracker.record_probe_ack(20.0, t0 + Duration::from_millis(i * 500));
+        }
+        for _ in 0..10 {
+            tracker.record_probe_sent();
+            tracker.record_probe_timeout();
+        }
+        assert_eq!(tracker.evaluate_health(4.0, 180.0, 3), LinkHealthState::Down);
+
+        // Internet returns: 3 consecutive ACKs should clear pre-outage losses
+        for i in 0..3 {
+            tracker.record_probe_sent();
+            tracker.record_probe_ack(22.0, t0 + Duration::from_secs(10) + Duration::from_millis(i * 500));
+        }
+        assert_eq!(
+            tracker.evaluate_health(4.0, 180.0, 3),
+            LinkHealthState::Healthy
+        );
+        assert_eq!(tracker.loss_pct(), 0.0);
     }
 }

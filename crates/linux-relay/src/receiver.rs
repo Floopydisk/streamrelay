@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -12,6 +12,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
+
+use crate::aggregator::ReturnRouteTable;
 
 /// Decoded inbound data/control packet tagged with the source WAN socket address.
 #[derive(Debug)]
@@ -33,6 +35,7 @@ pub struct AdminDatagram {
 pub struct MultiPathReceiver {
     socket: Arc<UdpSocket>,
     auth_key: Arc<[u8]>,
+    return_routes: Option<Arc<ReturnRouteTable>>,
 }
 
 impl MultiPathReceiver {
@@ -55,6 +58,27 @@ impl MultiPathReceiver {
         raw.set_reuse_address(true).ok();
         raw.set_recv_buffer_size(recv_buf).ok();
         raw.set_send_buffer_size(send_buf).ok();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::WSAIoctl;
+            const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+            let enable: u32 = 0;
+            let mut bytes_returned: u32 = 0;
+            unsafe {
+                let _ = WSAIoctl(
+                    raw.as_raw_socket() as usize,
+                    SIO_UDP_CONNRESET,
+                    (&enable as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes_returned,
+                    std::ptr::null_mut(),
+                    None,
+                );
+            }
+        }
         raw.set_nonblocking(true)
             .context("failed to mark UDP socket nonblocking")?;
         raw.bind(&addr.into())
@@ -63,7 +87,16 @@ impl MultiPathReceiver {
         let std_sock: std::net::UdpSocket = raw.into();
         let socket = Arc::new(UdpSocket::from_std(std_sock)?);
         info!(local_addr = %socket.local_addr()?, "multi-path UDP ingress listening");
-        Ok(Self { socket, auth_key })
+        Ok(Self {
+            socket,
+            auth_key,
+            return_routes: None,
+        })
+    }
+
+    pub fn with_return_routes(mut self, return_routes: Arc<ReturnRouteTable>) -> Self {
+        self.return_routes = Some(return_routes);
+        self
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -139,6 +172,9 @@ impl MultiPathReceiver {
     }
 
     async fn handle_probe(&self, packet: &Packet, src: SocketAddr, rx_us: u64) {
+        if let Some(ref routes) = self.return_routes {
+            routes.observe_wan_addr(packet.header.wan_id, src, Instant::now());
+        }
         let Ok(probe) = decode_probe_payload(&packet.payload) else {
             debug!(%src, "malformed probe payload");
             return;

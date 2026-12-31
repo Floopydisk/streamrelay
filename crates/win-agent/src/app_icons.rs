@@ -20,15 +20,22 @@ const KNOWN_BROADCAST_APPS: &[KnownBroadcastApp] = &[
     KnownBroadcastApp {
         display_name: "vMix",
         primary_exe: "vMix64.exe",
-        alt_exes: &["vMix.exe"],
+        alt_exes: &["vMix.exe", "vMix32.exe"],
         registry_keywords: &["vmix"],
         category: "Video Production",
     },
     KnownBroadcastApp {
         display_name: "OBS Studio",
         primary_exe: "obs64.exe",
-        alt_exes: &["obs32.exe"],
+        alt_exes: &["obs32.exe", "obs.exe"],
         registry_keywords: &["obs studio"],
+        category: "Video Production",
+    },
+    KnownBroadcastApp {
+        display_name: "PRISM Live Studio",
+        primary_exe: "PRISMLiveStudio.exe",
+        alt_exes: &["PRISMLive.exe"],
+        registry_keywords: &["prism live"],
         category: "Video Production",
     },
     KnownBroadcastApp {
@@ -189,11 +196,22 @@ impl InstalledAppIndex {
                     std::iter::once(spec.primary_exe).chain(spec.alt_exes.iter().copied());
                 for exe in all_exes {
                     if let Some(resolved) = self.resolve_exe_path(exe, Some(spec.display_name)) {
-                        let actual_name = Path::new(&resolved)
-                            .file_name()
-                            .map(|f| f.to_string_lossy().into_owned())
-                            .filter(|f| f.to_ascii_lowercase().ends_with(".exe"))
-                            .unwrap_or_else(|| exe.to_string());
+                        let resolved_path = Path::new(&resolved);
+                        // If a registry DisplayIcon pointed to a launcher/helper (e.g. vMix.exe)
+                        // inside the same folder as primary_exe (e.g. vMix64.exe), prefer primary_exe.
+                        let primary_sibling = resolved_path
+                            .parent()
+                            .map(|dir| dir.join(spec.primary_exe))
+                            .filter(|p| p.is_file());
+                        let actual_name = if primary_sibling.is_some() {
+                            spec.primary_exe.to_string()
+                        } else {
+                            resolved_path
+                                .file_name()
+                                .map(|f| f.to_string_lossy().into_owned())
+                                .filter(|f| f.to_ascii_lowercase().ends_with(".exe"))
+                                .unwrap_or_else(|| exe.to_string())
+                        };
                         matched_exe = Some(actual_name);
                         break;
                     }
@@ -558,6 +576,11 @@ fn probe_standard_windows_paths(exe_name: &str) -> Option<String> {
     } else if lower.contains("obs") && !lower.contains("streamlabs") {
         push_dir(&mut dirs_to_search, &pf, "obs-studio");
         push_dir(&mut dirs_to_search, &pf86, "obs-studio");
+    } else if lower.contains("prism") {
+        push_dir(&mut dirs_to_search, &pf, r"PRISMLiveStudio");
+        push_dir(&mut dirs_to_search, &pf, r"NAVER\PRISMLiveStudio");
+        push_dir(&mut dirs_to_search, &local, r"Programs\PRISMLiveStudio");
+        push_dir(&mut dirs_to_search, &pf86, r"PRISMLiveStudio");
     } else if lower.contains("streamlabs") {
         push_dir(&mut dirs_to_search, &pf, "Streamlabs OBS");
         push_dir(&mut dirs_to_search, &pf, "Streamlabs Desktop");

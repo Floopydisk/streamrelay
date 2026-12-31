@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -16,16 +17,16 @@ use steering::{
     SteeringPolicy, WanRole,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::capture::{CaptureEngineHandle, CaptureRoutingState, spawn_capture_engines};
-use crate::iface::{WanSocketPool, enumerate_interfaces};
+use crate::iface::{WanSocketPool, bind_local_udp_ingest_socket, enumerate_interfaces};
 use crate::process::{
-    RunningProcessSnapshot, TrafficClass, classify_process, is_dante_process,
-    scan_running_processes,
+    RunningProcessSnapshot, TrafficClass, classify_process, has_explicit_disabled_rule,
+    is_dante_process, scan_running_processes,
 };
 use crate::state::{
     ActionFeedback, AgentConfig, AppRuleConfig, AppViewModel, ControlCommand, DetectedInterface,
@@ -36,6 +37,7 @@ use crate::state::{
 struct IngestFrame {
     stream_id: u32,
     app_exe: String,
+    explicit_tier1: bool,
     is_keyframe_hint: bool,
     is_stream_reset: bool,
     payload: Vec<u8>,
@@ -275,6 +277,7 @@ pub async fn run_dataplane(
     let mut stream_stats: HashMap<u32, StreamRuntimeStats> = HashMap::new();
     let mut wan_inbound_rates: HashMap<String, WanInboundRate> = HashMap::new();
     let mut pending_probes: HashMap<(String, u64), Instant> = HashMap::new();
+    let mut last_socket_rebind: HashMap<String, Instant> = HashMap::new();
     let mut seq_counters: HashMap<u32, u64> = HashMap::new();
     let mut reset_epochs: HashMap<u32, u64> = HashMap::new();
     let mut remote_relay = RemoteRelayViewModel::default();
@@ -287,6 +290,9 @@ pub async fn run_dataplane(
 
     let (wan_rx_tx, mut wan_rx_rx) = mpsc::channel::<WanRxEvent>(4096);
     let (ingest_tx, mut ingest_rx) = mpsc::channel::<IngestFrame>(4096);
+    let (host_scan_tx, mut host_scan_rx) =
+        mpsc::channel::<(RunningProcessSnapshot, Vec<DetectedInterface>)>(4);
+    let mut host_scan_in_flight = false;
 
     let mut events: VecDeque<EventLogEntry> = VecDeque::with_capacity(64);
     push_event(
@@ -349,9 +355,10 @@ pub async fn run_dataplane(
     );
     reconcile_ingest_listeners(&startup_cfg.ingests, &mut ingest_pool, &ingest_tx);
 
-    let mut cached_relay_addr: Option<(String, SocketAddr, Instant)> = None;
-    let resolved_initial =
-        get_or_resolve_relay_addr(&startup_cfg.relay.endpoint, &mut cached_relay_addr).await;
+    let relay_resolver = RelayResolver::default();
+    let resolved_initial = relay_resolver
+        .resolve_with_short_timeout(&startup_cfg.relay.endpoint, Duration::from_millis(1500))
+        .await;
 
     sync_capture_routing(
         &startup_cfg,
@@ -393,10 +400,15 @@ pub async fn run_dataplane(
 
     let mut current_probe_interval_ms = startup_cfg.relay.probe_interval_ms.max(100);
     let mut probe_tick = tokio::time::interval(Duration::from_millis(current_probe_interval_ms));
+    probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut return_flush_tick = tokio::time::interval(Duration::from_millis(15));
+    return_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ui_tick = tokio::time::interval(Duration::from_millis(250));
-    let mut proc_tick = tokio::time::interval(Duration::from_secs(3));
+    ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut proc_tick = tokio::time::interval(Duration::from_millis(1500));
+    proc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut relay_sync_tick = tokio::time::interval(Duration::from_secs(5));
+    relay_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     publish_ui_snapshot(
         &state,
@@ -489,7 +501,18 @@ pub async fn run_dataplane(
                         | RelayAdminRequest::UpdateReorder { req_id, .. } => *req_id,
                     };
                     let cfg = state.current_config();
-                    if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                    let resolved = match relay_resolver.resolve_now(&cfg.relay.endpoint) {
+                        Some(addr) => Some(addr),
+                        None => {
+                            relay_resolver
+                                .resolve_with_short_timeout(
+                                    &cfg.relay.endpoint,
+                                    Duration::from_millis(1500),
+                                )
+                                .await
+                        }
+                    };
+                    if let Some(relay_addr) = resolved {
                         action_tracker.begin(action_id, progress_msg, Some(req_id), cmd_now);
                         let broadcast_unsynced = matches!(req, RelayAdminRequest::GetStatus { .. }) && !remote_relay.synced;
                         send_admin_request(
@@ -540,13 +563,21 @@ pub async fn run_dataplane(
                     } else {
                         "apply-endpoint"
                     };
-                    cached_relay_addr = None;
+                    if endpoint_changed {
+                        relay_resolver.invalidate();
+                    }
                     pending_probes.clear();
                     relay_was_connected = false;
                     remote_relay.synced = false;
                     remote_relay.last_message = "Connecting to cloud relay...".into();
                     shared_auth_key.store(Arc::new(cfg_after.relay.auth_token.as_bytes().to_vec()));
-                    if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg_after.relay.endpoint, &mut cached_relay_addr).await {
+                    if let Some(relay_addr) = relay_resolver
+                        .resolve_with_short_timeout(
+                            &cfg_after.relay.endpoint,
+                            Duration::from_millis(1500),
+                        )
+                        .await
+                    {
                         send_probe_burst(
                             &cfg_after,
                             relay_addr,
@@ -589,9 +620,10 @@ pub async fn run_dataplane(
                 if next_interval != current_probe_interval_ms {
                     current_probe_interval_ms = next_interval;
                     probe_tick = tokio::time::interval(Duration::from_millis(current_probe_interval_ms));
+                    probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 }
 
-                let cur_relay_addr = cached_relay_addr.as_ref().map(|(_, a, _)| *a);
+                let cur_relay_addr = relay_resolver.cached_addr(&cfg_after.relay.endpoint);
                 sync_capture_routing(
                     &cfg_after,
                     &policy,
@@ -641,7 +673,7 @@ pub async fn run_dataplane(
                                         ),
                                     );
                                 }
-                                if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                                if let Some(relay_addr) = relay_resolver.resolve_now(&cfg.relay.endpoint) {
                                     admin_req_seq = admin_req_seq.wrapping_add(1);
                                     let req = RelayAdminRequest::GetStatus { req_id: admin_req_seq };
                                     send_admin_request(
@@ -761,47 +793,66 @@ pub async fn run_dataplane(
                     }
                 }
             }
-            Some(frame) = ingest_rx.recv() => {
+            Some(first_frame) = ingest_rx.recv() => {
                 let cfg = state.current_config();
-                let class = classify_process(&frame.app_exe, &cfg.apps, &cfg.exclusions);
-                if class == TrafficClass::ExcludedDante {
-                    dante_bypassed_frames += 1;
-                    debug!(exe = %frame.app_exe, "bypassed Dante local audio frame");
-                    continue;
-                }
-                let is_tier1 = class == TrafficClass::Tier1Broadcast;
-                if frame.is_stream_reset {
-                    let epoch_slot = reset_epochs.entry(frame.stream_id).or_insert(0);
-                    *epoch_slot = epoch_slot.wrapping_add(1).max(1);
-                    let epoch = *epoch_slot;
-                    if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
-                        send_stream_reset(
-                            frame.stream_id,
-                            epoch,
-                            is_tier1,
-                            &policy,
-                            &wan_pool,
-                            relay_addr,
-                            cfg.relay.auth_token.as_bytes(),
-                        ).await;
+                let relay_addr = relay_resolver.resolve_now(&cfg.relay.endpoint);
+
+                let mut batch = Vec::with_capacity(64);
+                batch.push(first_frame);
+                while batch.len() < 64 {
+                    match ingest_rx.try_recv() {
+                        Ok(f) => batch.push(f),
+                        Err(_) => break,
                     }
-                    seq_counters.insert(frame.stream_id, 1);
-                    if let Some(rb) = return_reorders.get_mut(&frame.stream_id) {
-                        rb.reset();
-                    }
-                    continue;
                 }
 
-                queue.enqueue(QueuedPacket {
-                    stream_id: frame.stream_id,
-                    is_tier1,
-                    is_keyframe_or_control: frame.is_keyframe_hint,
-                    payload: frame.payload,
-                });
-                if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                for frame in batch {
+                    let class = classify_process(&frame.app_exe, &cfg.apps, &cfg.exclusions);
+                    if class == TrafficClass::ExcludedDante {
+                        dante_bypassed_frames += 1;
+                        debug!(exe = %frame.app_exe, "bypassed Dante local audio frame");
+                        continue;
+                    }
+                    // Honor explicit ingest tier="tier1" unless the user intentionally toggled
+                    // that application rule OFF in Broadcast App Patchbay.
+                    let is_tier1 = class == TrafficClass::Tier1Broadcast
+                        || (frame.explicit_tier1
+                            && !has_explicit_disabled_rule(&frame.app_exe, &cfg.apps));
+
+                    if frame.is_stream_reset {
+                        queue.purge_stream(frame.stream_id);
+                        let epoch_slot = reset_epochs.entry(frame.stream_id).or_insert(0);
+                        *epoch_slot = epoch_slot.saturating_add(1).max(now_unix_us()).max(1);
+                        let epoch = *epoch_slot;
+                        if let Some(addr) = relay_addr {
+                            send_stream_reset(
+                                frame.stream_id,
+                                epoch,
+                                is_tier1,
+                                &wan_pool,
+                                addr,
+                                cfg.relay.auth_token.as_bytes(),
+                            ).await;
+                        }
+                        seq_counters.insert(frame.stream_id, 1);
+                        if let Some(rb) = return_reorders.get_mut(&frame.stream_id) {
+                            rb.reset();
+                        }
+                        continue;
+                    }
+
+                    queue.enqueue(QueuedPacket {
+                        stream_id: frame.stream_id,
+                        is_tier1,
+                        is_keyframe_or_control: frame.is_keyframe_hint,
+                        payload: frame.payload,
+                    });
+                }
+
+                if let Some(addr) = relay_addr {
                     drain_tx_queue(
                         &cfg,
-                        relay_addr,
+                        addr,
                         &mut queue,
                         &mut policy,
                         &wan_pool,
@@ -842,8 +893,42 @@ pub async fn run_dataplane(
                 }
                 drain_policy_events(&mut policy, &mut events);
 
-                // Send fresh authenticated probe over every active WAN socket.
-                if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                // Automatic stale-socket port rotation: if a bound WAN has missed many
+                // consecutive probes (e.g. ISP dropped and returned with a blackholed CGNAT
+                // or router conntrack entry), rotate to a fresh ephemeral local UDP port.
+                let stale_miss_threshold = cfg.steering.missed_probes_down.max(3).saturating_mul(3);
+                let stale_wans: Vec<String> = policy
+                    .telemetry_snapshots(now)
+                    .into_iter()
+                    .filter(|(t, _)| t.enabled && t.missed_probes >= stale_miss_threshold)
+                    .map(|(t, _)| t.wan_id)
+                    .collect();
+                for wan_id in stale_wans {
+                    let recently_rotated = last_socket_rebind
+                        .get(&wan_id)
+                        .is_some_and(|ts| now.saturating_duration_since(*ts) < Duration::from_secs(15));
+                    if !recently_rotated && wan_pool.get(&wan_id).is_some() {
+                        if rotate_wan_socket(
+                            &wan_id,
+                            &mut wan_pool,
+                            &mut wan_rx_tasks,
+                            &wan_rx_tx,
+                            &shared_auth_key,
+                            &mut pending_probes,
+                        ) {
+                            last_socket_rebind.insert(wan_id.clone(), now);
+                            relay_resolver.trigger_background_refresh(&cfg.relay.endpoint);
+                            push_event(
+                                &mut events,
+                                "info",
+                                format!("Rotated local UDP port on WAN '{wan_id}' to refresh NAT/conntrack"),
+                            );
+                        }
+                    }
+                }
+
+                // Send fresh authenticated probe over every active WAN socket (never blocks on DNS).
+                if let Some(relay_addr) = relay_resolver.resolve_now(&cfg.relay.endpoint) {
                     send_probe_burst(
                         &cfg,
                         relay_addr,
@@ -874,7 +959,7 @@ pub async fn run_dataplane(
             _ = relay_sync_tick.tick() => {
                 // Periodically refresh remote relay targets & stream telemetry live
                 let cfg = state.current_config();
-                if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                if let Some(relay_addr) = relay_resolver.resolve_now(&cfg.relay.endpoint) {
                     admin_req_seq = admin_req_seq.wrapping_add(1);
                     let req = RelayAdminRequest::GetStatus { req_id: admin_req_seq };
                     send_admin_request(
@@ -889,9 +974,24 @@ pub async fn run_dataplane(
                 }
             }
             _ = proc_tick.tick() => {
+                // Offload Win32 process snapshot + adapter enumeration to a blocking worker thread
+                // so OS syscalls never stall live UDP packet forwarding.
+                if !host_scan_in_flight {
+                    host_scan_in_flight = true;
+                    let exclusions = state.current_config().exclusions.clone();
+                    let scan_tx = host_scan_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let procs = scan_running_processes();
+                        let nics = enumerate_interfaces(&exclusions);
+                        let _ = scan_tx.blocking_send((procs, nics));
+                    });
+                }
+            }
+            Some((next_procs, next_nics)) = host_scan_rx.recv() => {
+                host_scan_in_flight = false;
                 let cfg = state.current_config();
-                running_procs = scan_running_processes();
-                detected_nics = enumerate_interfaces(&cfg.exclusions);
+                running_procs = next_procs;
+                detected_nics = next_nics;
                 // Auto-reconcile WAN sockets on NIC hot-plug, wake-from-sleep, or DHCP IP renewal!
                 let (added, removed) = reconcile_sockets_and_listeners(
                     &cfg.wans,
@@ -913,9 +1013,9 @@ pub async fn run_dataplane(
                         ),
                     );
                     if !added.is_empty() {
-                        // Force fresh DNS resolution and probe immediately over newly bound NICs
-                        cached_relay_addr = None;
-                        if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                        // Refresh DNS asynchronously while keeping last-known-good IP and probe immediately
+                        relay_resolver.trigger_background_refresh(&cfg.relay.endpoint);
+                        if let Some(relay_addr) = relay_resolver.resolve_now(&cfg.relay.endpoint) {
                             send_probe_burst(
                                 &cfg,
                                 relay_addr,
@@ -941,7 +1041,7 @@ pub async fn run_dataplane(
                         }
                     }
                 }
-                let cur_relay_addr = cached_relay_addr.as_ref().map(|(_, a, _)| *a);
+                let cur_relay_addr = relay_resolver.cached_addr(&cfg.relay.endpoint);
                 sync_capture_routing(
                     &cfg,
                     &policy,
@@ -956,7 +1056,7 @@ pub async fn run_dataplane(
                 let tick_now = Instant::now();
                 action_tracker.tick(tick_now);
                 let cfg = state.current_config();
-                if let Some(relay_addr) = get_or_resolve_relay_addr(&cfg.relay.endpoint, &mut cached_relay_addr).await {
+                if let Some(relay_addr) = relay_resolver.resolve_now(&cfg.relay.endpoint) {
                     drain_tx_queue(
                         &cfg,
                         relay_addr,
@@ -967,7 +1067,7 @@ pub async fn run_dataplane(
                         &mut stream_stats,
                     ).await;
                 }
-                let cur_relay_addr = cached_relay_addr.as_ref().map(|(_, a, _)| *a);
+                let cur_relay_addr = relay_resolver.cached_addr(&cfg.relay.endpoint);
                 sync_capture_routing(
                     &cfg,
                     &policy,
@@ -1519,64 +1619,101 @@ fn reconcile_sockets_and_listeners(
     }
     for id in &added {
         if let Some(bound) = wan_pool.get(id) {
-            let sock = Arc::clone(&bound.socket);
-            let tx = wan_rx_tx.clone();
-            let auth = Arc::clone(shared_auth_key);
-            let wan_key = id.clone();
-            let handle = tokio::spawn(async move {
-                let mut buf = vec![0u8; 9000];
-                // IMPORTANT: On Windows (Winsock), sending UDP probes to a restarting or offline
-                // relay produces ICMP Port Unreachable -> recv_from returns WSAECONNRESET (10054).
-                // Never exit this loop on transient errors, otherwise the WAN can never auto-reconnect!
-                loop {
-                    let len = match sock.recv_from(&mut buf).await {
-                        Ok((len, _)) => len,
-                        Err(err) => match err.kind() {
-                            std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::Interrupted => continue,
-                            _ => {
-                                debug!(wan = %wan_key, "transient WAN UDP recv_from error: {err}");
-                                tokio::time::sleep(Duration::from_millis(15)).await;
-                                continue;
-                            }
-                        },
-                    };
-                    let rx_at = Instant::now();
-                    let key_guard = auth.load();
-                    if let Ok(pkt) = decode_packet_auth(&buf[..len], &key_guard) {
-                        if pkt.header.flags.contains(PacketFlags::PROBE_ACK) {
-                            if let Ok(probe) = decode_probe_payload(&pkt.payload) {
-                                let _ = tx.try_send(WanRxEvent::ProbeAck {
-                                    wan_id: wan_key.clone(),
-                                    probe_id: probe.probe_id,
-                                    received_at: rx_at,
-                                });
-                            }
-                        } else if pkt.header.stream_id == ADMIN_STREAM_ID
-                            && pkt.header.flags.contains(PacketFlags::CONTROL)
-                        {
-                            if let Ok(resp) = decode_admin_response(&pkt.payload) {
-                                let _ = tx.try_send(WanRxEvent::AdminResponse { response: resp });
-                            }
-                        } else if pkt.header.flags.contains(PacketFlags::DATA)
-                            && pkt.header.flags.contains(PacketFlags::RETURN_PATH)
-                        {
-                            let _ = tx.try_send(WanRxEvent::ReturnData {
-                                wan_id: wan_key.clone(),
-                                stream_id: pkt.header.stream_id,
-                                seq_no: pkt.header.seq_no,
-                                payload: pkt.payload,
-                                received_at: rx_at,
-                            });
-                        }
-                    }
-                }
-            });
+            let handle = spawn_wan_rx_task(
+                id.clone(),
+                Arc::clone(&bound.socket),
+                wan_rx_tx.clone(),
+                Arc::clone(shared_auth_key),
+            );
             wan_rx_tasks.insert(id.clone(), handle);
         }
     }
     (added, removed)
+}
+
+fn rotate_wan_socket(
+    wan_id: &str,
+    wan_pool: &mut WanSocketPool,
+    wan_rx_tasks: &mut HashMap<String, JoinHandle<()>>,
+    wan_rx_tx: &mpsc::Sender<WanRxEvent>,
+    shared_auth_key: &Arc<ArcSwap<Vec<u8>>>,
+    pending_probes: &mut HashMap<(String, u64), Instant>,
+) -> bool {
+    if !wan_pool.rebind_wan(wan_id) {
+        return false;
+    }
+    pending_probes.retain(|(wid, _), _| wid != wan_id);
+    if let Some(old) = wan_rx_tasks.remove(wan_id) {
+        old.abort();
+    }
+    if let Some(bound) = wan_pool.get(wan_id) {
+        let handle = spawn_wan_rx_task(
+            wan_id.to_string(),
+            Arc::clone(&bound.socket),
+            wan_rx_tx.clone(),
+            Arc::clone(shared_auth_key),
+        );
+        wan_rx_tasks.insert(wan_id.to_string(), handle);
+    }
+    true
+}
+
+fn spawn_wan_rx_task(
+    wan_key: String,
+    sock: Arc<tokio::net::UdpSocket>,
+    tx: mpsc::Sender<WanRxEvent>,
+    auth: Arc<ArcSwap<Vec<u8>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 9000];
+        // IMPORTANT: On Windows (Winsock), sending UDP probes to a restarting or offline
+        // relay produces ICMP Port Unreachable -> recv_from returns WSAECONNRESET (10054).
+        // Never exit this loop on transient errors, otherwise the WAN can never auto-reconnect!
+        loop {
+            let len = match sock.recv_from(&mut buf).await {
+                Ok((len, _)) => len,
+                Err(err) => match err.kind() {
+                    std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted => continue,
+                    _ => {
+                        debug!(wan = %wan_key, "transient WAN UDP recv_from error: {err}");
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        continue;
+                    }
+                },
+            };
+            let rx_at = Instant::now();
+            let key_guard = auth.load();
+            if let Ok(pkt) = decode_packet_auth(&buf[..len], &key_guard) {
+                if pkt.header.flags.contains(PacketFlags::PROBE_ACK) {
+                    if let Ok(probe) = decode_probe_payload(&pkt.payload) {
+                        let _ = tx.try_send(WanRxEvent::ProbeAck {
+                            wan_id: wan_key.clone(),
+                            probe_id: probe.probe_id,
+                            received_at: rx_at,
+                        });
+                    }
+                } else if pkt.header.stream_id == ADMIN_STREAM_ID
+                    && pkt.header.flags.contains(PacketFlags::CONTROL)
+                {
+                    if let Ok(resp) = decode_admin_response(&pkt.payload) {
+                        let _ = tx.try_send(WanRxEvent::AdminResponse { response: resp });
+                    }
+                } else if pkt.header.flags.contains(PacketFlags::DATA)
+                    && pkt.header.flags.contains(PacketFlags::RETURN_PATH)
+                {
+                    let _ = tx.try_send(WanRxEvent::ReturnData {
+                        wan_id: wan_key.clone(),
+                        stream_id: pkt.header.stream_id,
+                        seq_no: pkt.header.seq_no,
+                        payload: pkt.payload,
+                        received_at: rx_at,
+                    });
+                }
+            }
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1731,18 +1868,23 @@ async fn run_udp_ingest(
     mut return_rx: mpsc::Receiver<Bytes>,
     mut sd: watch::Receiver<bool>,
 ) {
-    let Ok(sock) = UdpSocket::bind(&ingest.listen_addr).await else {
-        warn!(addr = %ingest.listen_addr, "unable to bind local UDP ingest");
-        return;
+    let sock = match bind_local_udp_ingest_socket(&ingest.listen_addr) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(addr = %ingest.listen_addr, "unable to bind local UDP ingest: {err:#}");
+            return;
+        }
     };
+    let explicit_tier1 = ingest.tier.eq_ignore_ascii_case("tier1");
     info!(
         stream_id = ingest.stream_id,
         addr = %ingest.listen_addr,
         name = %ingest.name,
-        "bidirectional local UDP/SRT stream ingest listening"
+        "bidirectional local UDP/SRT stream ingest listening (4MB buffers, CONNRESET disabled)"
     );
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; 65536];
     let mut last_peer: Option<SocketAddr> = None;
+    let mut last_rx_at: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -1750,19 +1892,52 @@ async fn run_udp_ingest(
                 if *sd.borrow() { break; }
             }
             res = sock.recv_from(&mut buf) => {
-                if let Ok((n, peer)) = res {
-                    if n > 0 {
+                match res {
+                    Ok((n, peer)) if n > 0 => {
+                        let now = Instant::now();
+                        let peer_changed = last_peer != Some(peer);
+                        let idle_restarted = last_rx_at
+                            .is_some_and(|ts| now.saturating_duration_since(ts) >= Duration::from_secs(4));
+                        if peer_changed || idle_restarted {
+                            info!(
+                                stream_id = ingest.stream_id,
+                                %peer,
+                                peer_changed,
+                                idle_restarted,
+                                "UDP/SRT encoder session started or resumed — emitting STREAM_RESET"
+                            );
+                            let _ = tx.try_send(IngestFrame {
+                                stream_id: ingest.stream_id,
+                                app_exe: ingest.app_exe.clone(),
+                                explicit_tier1,
+                                is_keyframe_hint: true,
+                                is_stream_reset: true,
+                                payload: Vec::new(),
+                            });
+                        }
                         last_peer = Some(peer);
+                        last_rx_at = Some(now);
                         let slice = &buf[..n];
                         let is_keyframe_hint = detect_keyframe_or_control("udp", slice);
                         let _ = tx.try_send(IngestFrame {
                             stream_id: ingest.stream_id,
                             app_exe: ingest.app_exe.clone(),
+                            explicit_tier1,
                             is_keyframe_hint,
                             is_stream_reset: false,
                             payload: slice.to_vec(),
                         });
                     }
+                    Ok(_) => {}
+                    Err(err) => match err.kind() {
+                        std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted => continue,
+                        _ => {
+                            debug!(stream_id = ingest.stream_id, "transient local UDP ingest recv_from error: {err}");
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    },
                 }
             }
             Some(ret_bytes) = return_rx.recv() => {
@@ -1784,6 +1959,7 @@ async fn run_tcp_ingest(
         warn!(addr = %ingest.listen_addr, "unable to bind local TCP ingest");
         return;
     };
+    let explicit_tier1 = ingest.tier.eq_ignore_ascii_case("tier1");
     info!(
         stream_id = ingest.stream_id,
         addr = %ingest.listen_addr,
@@ -1814,6 +1990,7 @@ async fn run_tcp_ingest(
                     let _ = tx.send(IngestFrame {
                         stream_id: ingest.stream_id,
                         app_exe: ingest.app_exe.clone(),
+                        explicit_tier1,
                         is_keyframe_hint: true,
                         is_stream_reset: true,
                         payload: Vec::new(),
@@ -1836,6 +2013,7 @@ async fn run_tcp_ingest(
                             let _ = tx_conn.send(IngestFrame {
                                 stream_id,
                                 app_exe: exe.clone(),
+                                explicit_tier1,
                                 is_keyframe_hint,
                                 is_stream_reset: false,
                                 payload: slice.to_vec(),
@@ -1863,31 +2041,31 @@ async fn send_stream_reset(
     stream_id: u32,
     epoch: u64,
     is_tier1: bool,
-    policy: &SteeringPolicy,
     wan_pool: &WanSocketPool,
     relay_addr: SocketAddr,
     auth_key: &[u8],
 ) {
-    let decision = policy.select_paths(is_tier1, true);
     let tier = if is_tier1 {
         TrafficTier::Tier1Broadcast
     } else {
         TrafficTier::Tier2Standard
     };
-    for wan_id in decision.target_wans {
-        if let Some(bound) = wan_pool.get(&wan_id) {
-            let hdr = PacketHeader::new(
-                PacketFlags::new(PacketFlags::CONTROL | PacketFlags::STREAM_RESET),
-                tier,
-                stream_id,
-                bound.wire_wan_id,
-                epoch,
-                now_unix_us(),
-                0,
-            );
-            if let Ok(wire) = encode_packet_auth(&hdr, &[], auth_key) {
-                let _ = bound.socket.send_to(&wire, relay_addr).await;
-            }
+    // Broadcast STREAM_RESET across ALL active bound WAN sockets (twice each) so the cloud
+    // relay always resynchronizes promptly even during packet loss or mid-failover.
+    // The relay deduplicates duplicate copies using the monotonic `epoch`.
+    for (_, wire_wan_id, sock) in wan_pool.active_sockets() {
+        let hdr = PacketHeader::new(
+            PacketFlags::new(PacketFlags::CONTROL | PacketFlags::STREAM_RESET),
+            tier,
+            stream_id,
+            wire_wan_id,
+            epoch,
+            now_unix_us(),
+            0,
+        );
+        if let Ok(wire) = encode_packet_auth(&hdr, &[], auth_key) {
+            let _ = sock.send_to(&wire, relay_addr).await;
+            let _ = sock.send_to(&wire, relay_addr).await;
         }
     }
 }
@@ -1901,9 +2079,16 @@ async fn drain_tx_queue(
     seq_counters: &mut HashMap<u32, u64>,
     stream_stats: &mut HashMap<u32, StreamRuntimeStats>,
 ) {
+    let active_socks = wan_pool.active_sockets();
+    if active_socks.is_empty() {
+        // No physical WAN socket is currently bound; do not accumulate stale backlog.
+        queue.clear();
+        return;
+    }
+
     let auth_key = cfg.relay.auth_token.as_bytes();
     let mut processed = 0usize;
-    while processed < 128 {
+    while processed < 512 {
         let now = Instant::now();
         let Some(pkt) = queue.dequeue(now) else {
             break;
@@ -1911,10 +2096,6 @@ async fn drain_tx_queue(
         processed += 1;
 
         let decision = policy.select_paths(pkt.is_tier1, pkt.is_keyframe_or_control);
-        if decision.target_wans.is_empty() {
-            continue;
-        }
-
         let tier = if pkt.is_tier1 {
             TrafficTier::Tier1Broadcast
         } else {
@@ -1923,20 +2104,14 @@ async fn drain_tx_queue(
 
         let st = stream_stats.entry(pkt.stream_id).or_default();
         st.last_tier1 = pkt.is_tier1;
-        if let Some(primary_id) = decision.target_wans.first() {
-            st.last_wan_label = cfg
-                .wans
-                .iter()
-                .find(|w| w.id == *primary_id)
-                .map(|w| w.name.clone())
-                .unwrap_or_else(|| primary_id.clone());
-        }
 
         let seq_entry = seq_counters.entry(pkt.stream_id).or_insert(1);
         for chunk in pkt.payload.chunks(MAX_PAYLOAD_LEN) {
             let seq_no = *seq_entry;
             *seq_entry = seq_entry.wrapping_add(1);
-            st.tx_packets += 1;
+
+            let mut sent_any = false;
+            let mut sent_wan_id: Option<&str> = None;
 
             for (idx, wan_id) in decision.target_wans.iter().enumerate() {
                 let Some(bound) = wan_pool.get(wan_id) else {
@@ -1961,7 +2136,55 @@ async fn drain_tx_queue(
                 if let Ok(wire) = encode_packet_auth(&hdr, chunk, auth_key) {
                     if bound.socket.send_to(&wire, relay_addr).await.is_ok() {
                         policy.record_tx_bytes(wan_id, wire.len(), now);
+                        sent_any = true;
+                        if sent_wan_id.is_none() {
+                            sent_wan_id = Some(wan_id.as_str());
+                        }
                     }
+                }
+            }
+
+            // Fail-safe fallback: if the policy-selected WAN was unbound or returned an OS
+            // send error (e.g. ENETUNREACH before probe timeout triggered failover), transmit
+            // immediately over any surviving bound WAN socket instead of silently dropping!
+            if !sent_any {
+                for (fallback_id, wire_wan_id, sock) in &active_socks {
+                    if decision.target_wans.iter().any(|w| w == fallback_id) {
+                        continue;
+                    }
+                    let mut flags = PacketFlags::new(PacketFlags::DATA);
+                    if pkt.is_keyframe_or_control {
+                        flags = flags.with(PacketFlags::KEYFRAME_HINT);
+                    }
+                    let hdr = PacketHeader::new(
+                        flags,
+                        tier,
+                        pkt.stream_id,
+                        *wire_wan_id,
+                        seq_no,
+                        now_unix_us(),
+                        chunk.len() as u16,
+                    );
+                    if let Ok(wire) = encode_packet_auth(&hdr, chunk, auth_key) {
+                        if sock.send_to(&wire, relay_addr).await.is_ok() {
+                            policy.record_tx_bytes(fallback_id, wire.len(), now);
+                            sent_any = true;
+                            sent_wan_id = Some(fallback_id.as_str());
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if sent_any {
+                st.tx_packets += 1;
+                if let Some(used_id) = sent_wan_id {
+                    st.last_wan_label = cfg
+                        .wans
+                        .iter()
+                        .find(|w| w.id == used_id)
+                        .map(|w| w.name.clone())
+                        .unwrap_or_else(|| used_id.to_string());
                 }
             }
         }
@@ -2092,7 +2315,10 @@ fn publish_ui_snapshot(
         .iter()
         .map(|ing| {
             let class = classify_process(&ing.app_exe, &cfg.apps, &cfg.exclusions);
-            let is_tier1 = class == TrafficClass::Tier1Broadcast;
+            let is_tier1 = class != TrafficClass::ExcludedDante
+                && (class == TrafficClass::Tier1Broadcast
+                    || (ing.tier.eq_ignore_ascii_case("tier1")
+                        && !has_explicit_disabled_rule(&ing.app_exe, &cfg.apps)));
             let st = stream_stats.get(&ing.stream_id);
             let active_wan = st
                 .filter(|s| !s.last_wan_label.is_empty())
@@ -2122,7 +2348,7 @@ fn publish_ui_snapshot(
         .apps
         .iter()
         .map(|a| {
-            let pids = running_procs.pids_for_exe(&a.exe_name);
+            let pid_count = running_procs.matching_pid_count(&a.exe_name);
             let exe_path = running_procs
                 .path_for_exe(&a.exe_name)
                 .map(str::to_string)
@@ -2134,8 +2360,8 @@ fn publish_ui_snapshot(
                 exe_path,
                 category: a.category.clone(),
                 tunneled: a.tunneled,
-                running: !pids.is_empty(),
-                pid_count: pids.len(),
+                running: pid_count > 0,
+                pid_count,
                 is_preset: false,
             }
         })
@@ -2213,26 +2439,115 @@ fn push_event(
     events.push_front(EventLogEntry::now(severity, message));
 }
 
-async fn get_or_resolve_relay_addr(
-    endpoint: &str,
-    cache: &mut Option<(String, SocketAddr, Instant)>,
-) -> Option<SocketAddr> {
-    let now = Instant::now();
-    if let Some((cached_ep, addr, resolved_at)) = cache.as_ref() {
-        if cached_ep == endpoint
-            && now.saturating_duration_since(*resolved_at) < Duration::from_secs(30)
-        {
-            return Some(*addr);
+#[derive(Clone)]
+struct CachedRelayEndpoint {
+    endpoint: String,
+    addr: SocketAddr,
+    resolved_at: Instant,
+}
+
+/// Non-blocking DNS resolver for the cloud relay endpoint.
+/// Always serves the last-known-good IPv4 address on the packet hot path while refreshing
+/// expired entries asynchronously in the background (with a 3s timeout), so Windows DNS
+/// outages can never freeze packet forwarding, probing, or failover recovery.
+#[derive(Clone, Default)]
+struct RelayResolver {
+    cache: Arc<ArcSwap<Option<CachedRelayEndpoint>>>,
+    in_flight: Arc<AtomicBool>,
+}
+
+impl RelayResolver {
+    fn cached_addr(&self, endpoint: &str) -> Option<SocketAddr> {
+        if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+            return Some(addr);
         }
+        let guard = self.cache.load();
+        guard
+            .as_ref()
+            .filter(|c| c.endpoint == endpoint)
+            .map(|c| c.addr)
     }
-    if let Ok(addr) = endpoint.parse::<SocketAddr>() {
-        *cache = Some((endpoint.to_string(), addr, now));
-        return Some(addr);
+
+    fn resolve_now(&self, endpoint: &str) -> Option<SocketAddr> {
+        if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+            return Some(addr);
+        }
+        let guard = self.cache.load();
+        if let Some(c) = guard.as_ref() {
+            if c.endpoint == endpoint {
+                if c.resolved_at.elapsed() >= Duration::from_secs(30) {
+                    self.trigger_background_refresh(endpoint);
+                }
+                return Some(c.addr);
+            }
+        }
+        self.trigger_background_refresh(endpoint);
+        None
     }
-    let mut addrs = tokio::net::lookup_host(endpoint).await.ok()?;
-    let addr = addrs.find(|a| a.is_ipv4())?;
-    *cache = Some((endpoint.to_string(), addr, now));
-    Some(addr)
+
+    fn invalidate(&self) {
+        self.cache.store(Arc::new(None));
+    }
+
+    fn trigger_background_refresh(&self, endpoint: &str) {
+        if endpoint.parse::<SocketAddr>().is_ok() || endpoint.trim().is_empty() {
+            return;
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let ep = endpoint.to_string();
+        let cache = Arc::clone(&self.cache);
+        let in_flight = Arc::clone(&self.in_flight);
+        tokio::spawn(async move {
+            let resolved = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::lookup_host(ep.as_str()),
+            )
+            .await;
+            if let Ok(Ok(mut addrs)) = resolved {
+                if let Some(addr) = addrs.find(|a| a.is_ipv4()) {
+                    cache.store(Arc::new(Some(CachedRelayEndpoint {
+                        endpoint: ep,
+                        addr,
+                        resolved_at: Instant::now(),
+                    })));
+                }
+            }
+            in_flight.store(false, Ordering::Release);
+        });
+    }
+
+    async fn resolve_with_short_timeout(
+        &self,
+        endpoint: &str,
+        timeout: Duration,
+    ) -> Option<SocketAddr> {
+        if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+            self.cache.store(Arc::new(Some(CachedRelayEndpoint {
+                endpoint: endpoint.to_string(),
+                addr,
+                resolved_at: Instant::now(),
+            })));
+            return Some(addr);
+        }
+        let res = tokio::time::timeout(timeout, tokio::net::lookup_host(endpoint)).await;
+        if let Ok(Ok(mut addrs)) = res {
+            if let Some(addr) = addrs.find(|a| a.is_ipv4()) {
+                self.cache.store(Arc::new(Some(CachedRelayEndpoint {
+                    endpoint: endpoint.to_string(),
+                    addr,
+                    resolved_at: Instant::now(),
+                })));
+                return Some(addr);
+            }
+        }
+        self.cached_addr(endpoint)
+    }
 }
 
 fn slugify_id(name: &str) -> String {

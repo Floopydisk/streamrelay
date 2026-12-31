@@ -273,23 +273,41 @@ pub fn resolve_wan_binding(
                 );
                 return None;
             }
-            let matched_idx = detected_nics
+            if let Some(nic) = detected_nics
                 .iter()
                 .find(|n| !n.is_dante_excluded && n.ipv4 == configured)
-                .map(|n| n.if_index)
-                .unwrap_or(0);
-            return Some((configured.to_string(), matched_idx));
+            {
+                if !nic.link_up {
+                    return None;
+                }
+                return Some((configured.to_string(), nic.if_index));
+            }
+            return Some((configured.to_string(), 0));
         }
     }
 
-    // Match by friendly adapter name or description (non-Dante only, preferring link_up adapters)
+    // Match by friendly adapter name or description (non-Dante only, requiring link_up).
     let trimmed_iface = wan.interface_name.trim();
-    if let Some(nic) = detected_nics.iter().find(|n| {
-        !n.is_dante_excluded
-            && (n.name.eq_ignore_ascii_case(trimmed_iface)
-                || (!n.description.is_empty() && n.description.eq_ignore_ascii_case(trimmed_iface)))
-    }) {
-        return Some((nic.ipv4.clone(), nic.if_index));
+    let is_auto = trimmed_iface.is_empty()
+        || trimmed_iface.eq_ignore_ascii_case("auto")
+        || trimmed_iface.eq_ignore_ascii_case("default");
+
+    if !is_auto {
+        if let Some(nic) = detected_nics.iter().find(|n| {
+            !n.is_dante_excluded
+                && n.link_up
+                && (n.name.eq_ignore_ascii_case(trimmed_iface)
+                    || (!n.description.is_empty()
+                        && n.description.eq_ignore_ascii_case(trimmed_iface)))
+        }) {
+            return Some((nic.ipv4.clone(), nic.if_index));
+        }
+        // If host NICs were enumerated and the explicitly named adapter is down or absent,
+        // do NOT fall back to 0.0.0.0 (which would leak probes onto the surviving ISP and
+        // make a dead WAN falsely appear healthy).
+        if !detected_nics.is_empty() {
+            return None;
+        }
     }
 
     Some(("0.0.0.0".to_string(), 0))
@@ -326,6 +344,34 @@ pub fn apply_windows_unicast_if(raw_socket: std::os::windows::io::RawSocket, if_
     };
     if rc != 0 {
         warn!(if_index, rc, "setsockopt(IP_UNICAST_IF) returned non-zero");
+    }
+}
+
+/// Disables Winsock `SIO_UDP_CONNRESET` on a UDP socket so ICMP Port Unreachable packets
+/// (e.g., from a restarting cloud relay or closing local encoder like vMix/OBS) never poison
+/// `recv_from` with `WSAECONNRESET (10054)` or stall IOCP readiness.
+#[cfg(windows)]
+pub fn disable_udp_connreset(raw_socket: std::os::windows::io::RawSocket) {
+    use windows_sys::Win32::Networking::WinSock::WSAIoctl;
+    // IOC_IN | IOC_VENDOR | 12 == 0x9800000C (SIO_UDP_CONNRESET)
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    let enable: u32 = 0; // FALSE
+    let mut bytes_returned: u32 = 0;
+    let rc = unsafe {
+        WSAIoctl(
+            raw_socket as usize,
+            SIO_UDP_CONNRESET,
+            (&enable as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if rc != 0 {
+        warn!(rc, "WSAIoctl(SIO_UDP_CONNRESET=FALSE) returned non-zero");
     }
 }
 
@@ -483,28 +529,76 @@ impl WanSocketPool {
                     warn!(
                         wan_id = %w.id,
                         bind_ip = %target_bind,
-                        "failed to bind WAN socket on '{target_bind}' ({err:#}); falling back to 0.0.0.0"
+                        "failed to bind WAN socket on '{target_bind}' ({err:#}); waiting for NIC recovery"
                     );
-                    if let Ok(sock) = bind_wan_udp_socket("0.0.0.0", 0) {
-                        self.sockets.insert(
-                            w.id.clone(),
-                            BoundWanSocket {
-                                wan_id: w.id.clone(),
-                                wire_wan_id: wire_id,
-                                configured_ip: w.local_ip.clone(),
-                                effective_bind_ip: "0.0.0.0".into(),
-                                if_index: 0,
-                                socket: Arc::new(sock),
-                            },
-                        );
-                        added.push(w.id.clone());
-                    }
                 }
             }
         }
 
         (added, removed)
     }
+
+    /// Rebinds an active WAN socket to a fresh ephemeral local UDP port on the same IP & IfIndex.
+    /// This breaks stale ISP CGNAT / router firewall conntrack mappings after an internet drop.
+    pub fn rebind_wan(&mut self, wan_id: &str) -> bool {
+        let Some(existing) = self.sockets.get(wan_id) else {
+            return false;
+        };
+        let bind_ip = existing.effective_bind_ip.clone();
+        let if_index = existing.if_index;
+        match bind_wan_udp_socket(&bind_ip, if_index) {
+            Ok(sock) => {
+                let new_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+                if let Some(slot) = self.sockets.get_mut(wan_id) {
+                    slot.socket = Arc::new(sock);
+                }
+                info!(
+                    wan_id = %wan_id,
+                    bind_ip = %bind_ip,
+                    if_index,
+                    new_port,
+                    "rotated WAN UDP socket to fresh ephemeral port (NAT/conntrack refresh)"
+                );
+                true
+            }
+            Err(err) => {
+                warn!(
+                    wan_id = %wan_id,
+                    bind_ip = %bind_ip,
+                    "failed to rotate WAN UDP socket ({err:#}); keeping existing socket"
+                );
+                false
+            }
+        }
+    }
+}
+
+/// Binds a local UDP ingest socket (e.g. `127.0.0.1:19001` for vMix/OBS SRT) with 4 MB
+/// socket buffers and Windows `SIO_UDP_CONNRESET` disabled so encoder restarts never stall I/O.
+pub fn bind_local_udp_ingest_socket(listen_addr: &str) -> Result<UdpSocket> {
+    let addr: SocketAddr = listen_addr
+        .parse()
+        .with_context(|| format!("invalid UDP ingest listen address '{listen_addr}'"))?;
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+        .context("creating local UDP ingest socket")?;
+    raw.set_reuse_address(true).ok();
+    raw.set_send_buffer_size(4 * 1024 * 1024).ok();
+    raw.set_recv_buffer_size(4 * 1024 * 1024).ok();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        disable_udp_connreset(raw.as_raw_socket());
+    }
+    raw.set_nonblocking(true)?;
+    raw.bind(&addr.into())
+        .with_context(|| format!("binding local UDP ingest on {addr}"))?;
+    let std_sock: std::net::UdpSocket = raw.into();
+    Ok(UdpSocket::from_std(std_sock)?)
 }
 
 fn bind_wan_udp_socket(local_ip: &str, if_index: u32) -> Result<UdpSocket> {
@@ -518,6 +612,7 @@ fn bind_wan_udp_socket(local_ip: &str, if_index: u32) -> Result<UdpSocket> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawSocket;
+        disable_udp_connreset(raw.as_raw_socket());
         apply_windows_unicast_if(raw.as_raw_socket(), if_index);
     }
     #[cfg(not(windows))]
@@ -606,5 +701,16 @@ mod tests {
             priority: 9,
         };
         assert!(resolve_wan_binding(&dante_wan, &nics, &excl).is_none());
+
+        // Missing or disconnected explicitly named NIC must NOT leak onto 0.0.0.0
+        let unplugged = WanConfig {
+            id: "usb".into(),
+            name: "USB Tether".into(),
+            interface_name: "Ethernet 5".into(),
+            local_ip: "0.0.0.0".into(),
+            enabled: true,
+            priority: 3,
+        };
+        assert!(resolve_wan_binding(&unplugged, &nics, &excl).is_none());
     }
 }

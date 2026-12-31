@@ -71,22 +71,44 @@ impl PrioritySteeringQueue {
 
     pub fn enqueue(&mut self, packet: QueuedPacket) -> bool {
         if packet.is_tier1 {
-            if self.tier1.len() >= self.config.tier1_capacity {
+            if self.config.tier1_capacity == 0 {
                 self.metrics.tier1_dropped += 1;
                 return false;
+            }
+            if self.tier1.len() >= self.config.tier1_capacity {
+                // Head-drop oldest stale packet so live broadcast keyframes & SRT handshakes
+                // are never blocked behind stale pre-outage backlog.
+                self.tier1.pop_front();
+                self.metrics.tier1_dropped += 1;
             }
             self.metrics.tier1_enqueued += 1;
             self.tier1.push_back(packet);
             true
         } else {
-            if self.tier2.len() >= self.config.tier2_capacity {
+            if self.config.tier2_capacity == 0 {
                 self.metrics.tier2_dropped += 1;
                 return false;
+            }
+            if self.tier2.len() >= self.config.tier2_capacity {
+                self.tier2.pop_front();
+                self.metrics.tier2_dropped += 1;
             }
             self.metrics.tier2_enqueued += 1;
             self.tier2.push_back(packet);
             true
         }
+    }
+
+    /// Removes all queued frames for `stream_id` (invoked on STREAM_RESET / encoder reconnect).
+    pub fn purge_stream(&mut self, stream_id: u32) {
+        self.tier1.retain(|p| p.stream_id != stream_id);
+        self.tier2.retain(|p| p.stream_id != stream_id);
+    }
+
+    /// Clears all queued packets (e.g., when no WAN or relay address is reachable).
+    pub fn clear(&mut self) {
+        self.tier1.clear();
+        self.tier2.clear();
     }
 
     /// Dequeues the next packet to transmit, always draining Tier 1 first before considering Tier 2.
