@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.4](https://github.com/Floopydisk/streamrelay/compare/v0.1.3...v0.1.4) (2026-12-31)
+
+
+### Features
+
+* add HTTP health check endpoint and Docker healthcheck ([bd7b7b3](https://github.com/Floopydisk/streamrelay/commit/bd7b7b34c4f5da5ef529ab709f2fa9c0fadf4cf7))
+* **ci:** add pull request trigger to release workflow ([67f0e9f](https://github.com/Floopydisk/streamrelay/commit/67f0e9f6a233b32907756f3df9729821f4ab4e64))
+
+
+### Refactoring
+
+* **win-agent:** clarify capture method text in overview view ([92e5882](https://github.com/Floopydisk/streamrelay/commit/92e5882e7c88e2acdca9a2048b0a8efca7f5d87a))
+* **win-agent:** import SteeringMode in dataplane ([bc27487](https://github.com/Floopydisk/streamrelay/commit/bc27487ccd8ab742f4174a9ee473e0612fe60e43))
+
 ## [0.1.3](https://github.com/Floopydisk/streamrelay/compare/v0.1.2...v0.1.3) (2026-12-30)
 
 
