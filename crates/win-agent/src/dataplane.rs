@@ -2462,10 +2462,12 @@ impl RelayResolver {
             return Some(addr);
         }
         let guard = self.cache.load();
-        guard
-            .as_ref()
-            .filter(|c| c.endpoint == endpoint)
-            .map(|c| c.addr)
+        if let Some(c) = guard.as_ref() {
+            if c.endpoint == endpoint {
+                return Some(c.addr);
+            }
+        }
+        None
     }
 
     fn resolve_now(&self, endpoint: &str) -> Option<SocketAddr> {
@@ -2504,19 +2506,21 @@ impl RelayResolver {
         let cache = Arc::clone(&self.cache);
         let in_flight = Arc::clone(&self.in_flight);
         tokio::spawn(async move {
-            let resolved = tokio::time::timeout(
+            let found_addr = match tokio::time::timeout(
                 Duration::from_secs(3),
                 tokio::net::lookup_host(ep.as_str()),
             )
-            .await;
-            if let Ok(Ok(mut addrs)) = resolved {
-                if let Some(addr) = addrs.find(|a| a.is_ipv4()) {
-                    cache.store(Arc::new(Some(CachedRelayEndpoint {
-                        endpoint: ep,
-                        addr,
-                        resolved_at: Instant::now(),
-                    })));
-                }
+            .await
+            {
+                Ok(Ok(mut addrs)) => addrs.find(|a| a.is_ipv4()),
+                _ => None,
+            };
+            if let Some(addr) = found_addr {
+                cache.store(Arc::new(Some(CachedRelayEndpoint {
+                    endpoint: ep,
+                    addr,
+                    resolved_at: Instant::now(),
+                })));
             }
             in_flight.store(false, Ordering::Release);
         });
